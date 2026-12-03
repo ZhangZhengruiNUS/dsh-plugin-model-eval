@@ -1,7 +1,8 @@
 import {resolve,join} from 'node:path';
-import type {JsonValue,ProtocolRefs,Question,Track} from '../contracts.ts';
+import type {JsonValue,ProtocolRefs,ProtocolSet,Question,Track} from '../contracts.ts';
 import type {ProtocolDescriptor,ProtocolRegistry,ResolvedProtocolSet} from './tier-contracts.ts';
-import {readProtocolCatalog,readCatalogFile,verifyBundle,bytesHash,readBundleCache} from '../resources/catalog.ts';
+import {readProtocolCatalog,readCatalogFile,bytesHash,readBundleCache} from '../resources/catalog.ts';
+import {resolveProtocolOnce} from './protocol-resolution.ts';
 import {usesContestWallSafety} from './five-schema.ts';
 import {loadProtocolSet,readResourceManifest,writingQuestions} from './protocols.ts';
 import {identityHash,protocolKey,questionCompatibility} from './protocol-identity.ts';
@@ -17,6 +18,14 @@ export async function createProtocolRegistry(packageRoot:string,previousWriting?
     const {bundleId,...value}=entry;return structuredClone(value);
   };
   const resources=join(packageRoot,'resources');
+  const runCache=new Map<string,Promise<ResolvedProtocolSet>>(),readCache=new Map<string,Promise<ResolvedProtocolSet>>();
+  // Root-local historical writing and archived bundles must not cross a data-root switch.
+  const cacheKey=(refs:ProtocolRefs)=>JSON.stringify([protocolKey(refs),localRoot?.()??null]);
+  let legacyPromise:Promise<ProtocolSet>|undefined;
+  function legacyProtocolSet(){
+    const pending=legacyPromise??=loadProtocolSet(resources).catch(error=>{if(legacyPromise===pending)legacyPromise=undefined;throw error;});
+    return pending;
+  }
   async function packagedWriting(writingId:string){
     const manifest=await readResourceManifest(resources);
     if(manifest.writingId!==CURRENT_WRITING_ID)throw Error('WRITING_EDITION_MISMATCH');
@@ -32,13 +41,12 @@ export async function createProtocolRegistry(packageRoot:string,previousWriting?
     return writingQuestions(rows);
   }
   async function resolveProtocol(refs:ProtocolRefs,usage:'run'|'advisor'):Promise<ResolvedProtocolSet>{
-    // Recheck the pinned catalog on every resolution rather than trust a mutable file cache.
-    await readProtocolCatalog(packageRoot);
+    // The registry owns one verified catalog; package upgrades create a new registry.
     const baseRefs={...refs,writingId:generalWritingRef(refs.writingId)};
     const entry=catalog.entries.find(e=>protocolKey(e.refs)===protocolKey(baseRefs));if(!entry)throw Error('UNKNOWN_PROTOCOL');
     // Advice needs the exact questions and identities, but never executes a scorer.
     const readOnly=usage==='advisor'&&entry.bundleId!=='legacy';
-    const legacy=readOnly?undefined:await loadProtocolSet(resources);
+    const legacy=readOnly?undefined:await legacyProtocolSet();
     if(legacy&&legacy.writingId!==CURRENT_WRITING_ID)throw Error('WRITING_EDITION_MISMATCH');
     let writing:readonly Question[];
     if(refs.writingId===CURRENT_WRITING_ID){
@@ -55,7 +63,7 @@ export async function createProtocolRegistry(packageRoot:string,previousWriting?
     }else{
       const bundle=catalog.bundles.find(b=>b.id===entry.bundleId)!;
       const localOnly=catalog.localOnlyBundles?.includes(bundle.id)===true;
-      if(!readOnly&&!localOnly)await verifyBundle(packageRoot,bundle);
+      // Resolution reads and hashes the question file; full runtime verification belongs to materialization.
       if(bundle.resourceVersion!==refs.resourceVersion||entry.allowNewRuns&&!bundle.runtimePassed)throw Error('PROTOCOL_NOT_VERIFIED');
       let bytes:Buffer;
       try {
@@ -100,9 +108,9 @@ export async function createProtocolRegistry(packageRoot:string,previousWriting?
     return tracks?.includes('writing')?{...entry.refs,writingId:CURRENT_WRITING_ID}:entry.refs;
   }
   return {list:()=>catalog.entries.map(descriptor),
-    resolve:refs=>resolveProtocol(refs,'run'),
-    resolveForRead:refs=>resolveProtocol(refs,'advisor'),
-    async forNewRun(id,tracks){return resolveProtocol(newRunRefs(id,tracks),'run');},
-    async forTimeAdvisor(id,tracks){return resolveProtocol(newRunRefs(id,tracks),'advisor');},
+    resolve:refs=>resolveProtocolOnce(runCache,cacheKey(refs),()=>resolveProtocol(refs,'run')),
+    resolveForRead:refs=>resolveProtocolOnce(readCache,cacheKey(refs),()=>resolveProtocol(refs,'advisor')),
+    forNewRun(id,tracks){const refs=newRunRefs(id,tracks);return resolveProtocolOnce(runCache,cacheKey(refs),()=>resolveProtocol(refs,'run'));},
+    forTimeAdvisor(id,tracks){const refs=newRunRefs(id,tracks);return resolveProtocolOnce(readCache,cacheKey(refs),()=>resolveProtocol(refs,'advisor'));},
   };
 }

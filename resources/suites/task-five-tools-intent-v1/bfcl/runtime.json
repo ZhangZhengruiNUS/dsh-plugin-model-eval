@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "kind": "sealed-bfcl-intent-correction",
+  "files": [
+    {
+      "path": "tool_worker.py",
+      "sha256": "97bcf7a683181b9b6de6cc5a0f0ffab9ce299496f4e8123e9c16fb3f06e5273d"
+    }
+  ]
+}

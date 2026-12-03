@@ -1,3 +1,5 @@
+import {distribution} from '../../distribution.ts';
+
 interface ChartPreset {
   name: string;
   selected: string[];
@@ -14,7 +16,7 @@ export function refreshPresetKeys(keys: readonly string[], available: ReadonlySe
 
 function readStored(scope: string, preference: 'selection' | 'presets'): unknown {
   try {
-    const value = localStorage.getItem(`dsh-model-coordinates:chart-${preference}:${scope}`);
+    const value = localStorage.getItem(`${distribution.preferencePrefix}:chart-${preference}:${scope}`);
     return value === null ? undefined : JSON.parse(value);
   } catch {
     return undefined;
@@ -23,7 +25,7 @@ function readStored(scope: string, preference: 'selection' | 'presets'): unknown
 
 function writeStored(scope: string, preference: 'selection' | 'presets', value: unknown): boolean {
   try {
-    localStorage.setItem(`dsh-model-coordinates:chart-${preference}:${scope}`, JSON.stringify(value));
+    localStorage.setItem(`${distribution.preferencePrefix}:chart-${preference}:${scope}`, JSON.stringify(value));
     return true;
   } catch {
     return false;

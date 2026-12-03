@@ -19,7 +19,7 @@ const transportCodes=[
 const codeToken=new RegExp('\\b(?:'+transportCodes.join('|')+')\\b','g');
 const knownCodes=new Set([
   ...transportCodes,
-  'UPSTREAM_ERROR','PI_AI_ERROR','SERVER','TRANSPORT','TIMEOUT','NETWORK_ERROR','LLM_STREAM_IDLE_TIMEOUT',
+  'UPSTREAM_ERROR','PI_AI_ERROR','SERVER','TRANSPORT','TIMEOUT','NETWORK_ERROR','LLM_STREAM_IDLE_TIMEOUT','TARGET_CHANGED',
   'INCOMPLETE_STREAM','ABORTED','AUTH','AUTHENTICATION_ERROR','AUTHENTICATION_FAILED','PERMISSION_DENIED',
   'INVALID_REQUEST','MODEL_NOT_FOUND','RATE_LIMIT','RATE_LIMITED','OVERLOADED','SERVICE_UNAVAILABLE',
   'INVALID_CONFIG','CONTEXT_LENGTH_EXCEEDED','CONTEXT_WINDOW_EXCEEDED','UNSUPPORTED_OPTION','UNSUPPORTED_REASONING_EFFORT',
@@ -32,16 +32,15 @@ const providerCode=/^(?:InvalidParameter|InvalidParameterValue|InvalidArgument|M
 const requestIdPattern=/^(?:(?:req(?:uest)?|rqt|resp|logid)[-_][a-zA-Z0-9_-]{8,112}|[0-9a-f]{16,96}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i;
 const requestIdSuffix=/^\s*\((?:request[ _-]?id|x-request-id|x-tt-logid)[ \t]*[:=][ \t]*([A-Za-z0-9_-]{16,128})\)[ \t]*$/i;
 const httpReason=/^(?:bad gateway|service unavailable|internal server error|too many requests|rate limit exceeded|invalid request|bad request|gateway timeout|unauthorized|forbidden|status code \(no body\))[ \t]*/i;
-const detailPatterns=[
-  /\b(?:connect|connection|request|gateway|upstream|read|headers|response) (?:timed out|timeout)(?: error)?\b/i,
-  /\b(?:connection reset by peer|connection refused|connection closed|socket hang up|other side closed|premature close|fetch failed)\b/i,
-  /\b(?:stream ended before completion|stream ended without a finish reason|incomplete stream|no response headers|status code \(no body\))\b/i,
-  /\b(?:bad gateway|service unavailable|service temporarily unavailable|internal server error|server overloaded|too many requests|rate limit exceeded)\b/i,
-  /\b(?:invalid parameter|missing required parameter|unsupported parameter|invalid request|model not found|context length exceeded|permission denied|authentication failed|quota exceeded)\b/i,
-  /\b(?:reasoning_content|tool_call_id) (?:is required|is missing|must be present|must be passed back)\b/i,
-  /\b(?:max_tokens|max_output_tokens|max_completion_tokens) must be (?:between \d{1,8} and \d{1,8}|(?:at most|less than or equal to|greater than or equal to) \d{1,8})(?!\d)/i,
-  /\b(?:max_tokens|max_output_tokens|max_completion_tokens) (?:cannot|must not) exceed \d{1,8}(?!\d)/i,
-];
+const MAX_DETAIL=4096;
+export function maskCredentials(text:string):string {
+  return text
+    .replace(/(https?:\/\/)[^\s/?#@]+@/gi,'$1[已隐藏]@')
+    .replace(/(\b(?:set-cookie|cookie)["']?\s*:\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\r\n]+)/gi,'$1[已隐藏]')
+    .replace(/(\b(?:proxy[-_]?authorization|authorization|(?:x[-_])?(?:api[-_]?key|auth[-_]?token|access[-_]?token|refresh[-_]?token|session[-_]?token)|password|client[-_]?secret|token)["']?[ \t]*[:=][ \t]*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:bearer|basic)\s+[^\s,;&)"']+|[^\s,;&)"']+)/gi,'$1[已隐藏]')
+    .replace(/\b(Bearer|Basic)\s+([A-Za-z0-9._~+=/-]{8,})/gi,'$1 [已隐藏]')
+    .replace(/\bsk-[A-Za-z0-9_-]{16,}\b/g,'[已隐藏]');
+}
 
 function own(value:unknown,key:string):unknown {
   if(!value||typeof value!=='object')return undefined;
@@ -87,7 +86,7 @@ function jsonPrefix(text:string):{value:unknown;end:number}|undefined {
   }
 }
 
-/** Project an error across the persistence boundary. Arbitrary provider prose is never saved. */
+/** Keep the error text received from the host; inspect only named diagnostic fields, never dump the error object. */
 export function captureUpstreamDiagnostic(input:unknown):UpstreamDiagnostic|undefined {
   const codes=new Set<string>(),detail=new Set<string>();
   const seen=new WeakSet<object>();
@@ -102,11 +101,10 @@ export function captureUpstreamDiagnostic(input:unknown):UpstreamDiagnostic|unde
     if(reason==='content_filter'||reason==='network_error')finishReason??=reason;
   }
   function inspectText(value:string,depth:number):void {
-    // Parse only complete bounded messages. A partial prefix may end inside a secret or a prompt.
-    if(value.length>MAX_INPUT){detailFiltered=true;return;}
-    if(!value.trim())return;
-    detailFiltered=true;
-    const text=value.trim();
+    const oversized=value.length>MAX_INPUT;
+    const text=(oversized?value.slice(0,MAX_INPUT):value).trim();
+    if(!text)return;
+    if(oversized)detailFiltered=true;
     const header=/^(?:(?:HTTP(?:\s+status(?:\s+code)?)?|Error)\s*[: ]+\s*)?([45]\d{2})(?=\s|:|\{|$)\s*:?\s*/i.exec(text);
     if(header)inferredStatus??=Number(header[1]);
     const body=header?text.slice(header[0].length):text;
@@ -121,11 +119,10 @@ export function captureUpstreamDiagnostic(input:unknown):UpstreamDiagnostic|unde
     }
     const reason=header&&httpReason.exec(body);
     if(reason)inferredRequestId??=knownId(requestIdSuffix.exec(body.slice(reason[0].length))?.[1]);
-    // Preserve original wording only for closed diagnostic phrases and numeric limits.
-    for(const pattern of detailPatterns){
-      const phrase=pattern.exec(text)?.[0];
-      if(phrase&&detail.size<5)detail.add(phrase.replace(/\s+/g,' '));
-    }
+    const safe=maskCredentials(text);
+    if(safe!==text)detailFiltered=true;
+    if(detail.size<5)detail.add(safe);
+    else if(!detail.has(safe))detailFiltered=true;
     for(const match of text.matchAll(codeToken)){addCode(match[0]);if(codes.size>=8)break;}
   }
   function inspect(value:unknown,depth:number):void {
@@ -151,6 +148,8 @@ export function captureUpstreamDiagnostic(input:unknown):UpstreamDiagnostic|unde
   }
   inspect(input,0);
   const status=httpStatus??inferredStatus;
+  const detailText=[...detail].join('\n');
+  if(detailText.length>MAX_DETAIL)detailFiltered=true;
   requestId??=inferredRequestId;
   if(!codes.size&&!detail.size&&!status&&!requestId&&!parameter&&!finishReason&&!detailFiltered)return undefined;
   return {
@@ -158,7 +157,7 @@ export function captureUpstreamDiagnostic(input:unknown):UpstreamDiagnostic|unde
     ...(status?{httpStatus:status,...(!httpStatus?{statusFromMessage:true as const}:{})}:{}),
     ...(requestId?{requestId}:{}),
     ...(parameter?{parameter}:{}),
-    ...(detail.size?{detail:[...detail].join(' · ')}:{}),
+    ...(detailText?{detail:detailText.length>MAX_DETAIL?detailText.slice(0,MAX_DETAIL-1)+'…':detailText}:{}),
     ...(finishReason?{finishReason}:{}),
     ...(detailFiltered?{detailFiltered:true as const}:{}),
   };

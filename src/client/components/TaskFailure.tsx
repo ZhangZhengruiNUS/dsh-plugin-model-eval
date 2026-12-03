@@ -24,6 +24,7 @@ function failureTitle(error: TechnicalError): string {
   if (status === 403) return '模型接口拒绝访问';
   if (error.upstreamCause === 'transport' || error.code === 'NETWORK_ERROR') return '模型调用传输异常';
   if (error.code === 'UPSTREAM_ERROR') return '模型接口调用中断，原因未明';
+  if (error.code === 'TARGET_CHANGED') return '模型配置核对未通过';
   if (error.code === 'ABORTED') return t.abortedHelp;
   return error.message;
 }
@@ -39,8 +40,8 @@ export function upstreamDiagnosticRows(error: TechnicalError): [string, React.Re
   if (diagnostic?.requestId) rows.push(['上游请求 ID', <code>{diagnostic.requestId}</code>]);
   if (diagnostic?.parameter) rows.push(['相关参数', <code>{diagnostic.parameter}</code>]);
   if (finish && Object.hasOwn(providerEndLabels, finish)) rows.push(['上游结束原因', <>{providerEndLabels[finish]} · <code>{finish}</code></>]);
-  if (diagnostic?.detail) rows.push(['接口详情', diagnostic.detail]);
-  else if (diagnostic?.detailFiltered) rows.push(['接口详情', '接口错误原文未保留']);
+  if (diagnostic?.detail) rows.push([error.code==='TARGET_CHANGED'?'不一致原因':'错误信息', <span className="me-error-text">{diagnostic.detail}</span>]);
+  else if (diagnostic?.detailFiltered) rows.push(['错误信息', '此记录未保存错误文本']);
   return rows;
 }
 

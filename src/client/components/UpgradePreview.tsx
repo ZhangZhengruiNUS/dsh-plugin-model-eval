@@ -2,7 +2,7 @@ import {Checkbox} from '../primitives/primitives.tsx';
 import {ExecutionSettings} from './ExecutionSettings.tsx';
 import {concurrencyError,parseConcurrency} from './ConcurrencyInput.tsx';
 import * as React from 'react';
-import type {ParamValue,TargetSnapshot,UpgradePreview as DeepPreview,UpgradeCommit} from '../../contracts.ts';
+import {DEFAULT_RUN_CONCURRENCY,type ModelConfigurationSnapshot,type ParamValue,type TargetSnapshot,type UpgradePreview as DeepPreview,type UpgradeCommit} from '../../contracts.ts';
 import {ActionButton,activityUnavailable,Button,Modal,ModelLabel,type PageProps} from '../ui.tsx';
 import {ConfigEditor,emptyDraft,resolveDraft,type Draft} from '../pages/NewRun.tsx';
 import type {EditionUpgradePreview} from '../../evaluation/tier-contracts.ts';
@@ -15,7 +15,7 @@ const fields=['temperature','maxTokens','reasoningEffort','stop'];
 function sourceParameters(target:TargetSnapshot){const values:Record<string,string>={},overrides:Record<string,ParamValue>={};for(const key of fields){const p=target.controls[key];if(p?.state==='known'){values[key]=typeof p.value==='string'?p.value:JSON.stringify(p.value);overrides[key]={state:'known',value:p.value,source:'override'};}else if(p?.state==='unset'){values[key]='';overrides[key]={state:'unset'};}}return {values,overrides};}
 export function UpgradePreview({sourceRunId,onClose,onStarted,onIndependent,editionGeneralId,...props}:PageProps&{sourceRunId:string;editionGeneralId?:string;onClose():void;onStarted():void;onIndependent():void}){
   const source=props.data.runs.find(r=>r.runId===sourceRunId),edition=!!editionGeneralId,deep=props.data.protocols.find(p=>edition?p.descriptor.refs.generalId===editionGeneralId:p.descriptor.allowNewRuns&&p.descriptor.general.tier==='deep'&&p.descriptor.general.parentGeneralId===source?.protocols.generalId),ready=!!deep?.prepared&&deep.descriptor.allowNewRuns;
-  const [draft,setDraft]=React.useState<Draft>(emptyDraft),[preview,setPreview]=React.useState<Preview>(),[concurrencyInput,setConcurrency]=React.useState('4'),[timeout,setTimeoutValue]=React.useState(300),[working,setWorking]=React.useState(''),[error,setError]=React.useState(''),[loading,setLoading]=React.useState(true),[now,setNow]=React.useState(Date.now);
+  const [draft,setDraft]=React.useState<Draft>(emptyDraft),[preview,setPreview]=React.useState<Preview>(),[concurrencyInput,setConcurrency]=React.useState(String(DEFAULT_RUN_CONCURRENCY)),[timeout,setTimeoutValue]=React.useState(300),[working,setWorking]=React.useState(''),[error,setError]=React.useState(''),[loading,setLoading]=React.useState(true),[now,setNow]=React.useState(Date.now);
   const concurrency=parseConcurrency(concurrencyInput);
   const [confirmed,setConfirmed]=React.useState(false);
   const usageNoticeId=React.useId();
@@ -24,7 +24,7 @@ export function UpgradePreview({sourceRunId,onClose,onStarted,onIndependent,edit
   React.useEffect(()=>{const cancel=new AbortController();setLoading(true);if(!source){setError('来源记录不在当前目录中。');setLoading(false);return()=>cancel.abort();}
     const choice=props.data.models.find(m=>m.providerId===source.target.providerId&&m.modelId===source.target.modelId);if(!choice){setError('宿主中已找不到来源模型，请重新选择配置。');setLoading(false);return()=>cancel.abort();}
     const {values,overrides}=sourceParameters(source.target),deployment=source.target.deployment?.value??'';
-    void props.api<{handle:string;target:TargetSnapshot}>('snapshot',{providerId:choice.providerId,modelId:choice.modelId,overrides,deployment},cancel.signal).then(snapshot=>{if(!cancel.signal.aborted)setDraft({...emptyDraft(),model:JSON.stringify([choice.providerId,choice.modelId]),deployment,fields:values,snapshot});}).catch(e=>{if(!cancel.signal.aborted)setError(e.message);}).finally(()=>{if(!cancel.signal.aborted)setLoading(false);});return()=>cancel.abort();
+    void props.api<ModelConfigurationSnapshot>('snapshot',{providerId:choice.providerId,modelId:choice.modelId,overrides,deployment},cancel.signal).then(snapshot=>{if(!cancel.signal.aborted)setDraft({...emptyDraft(),model:JSON.stringify([choice.providerId,choice.modelId]),deployment,fields:values,snapshot});}).catch(e=>{if(!cancel.signal.aborted)setError(e.message);}).finally(()=>{if(!cancel.signal.aborted)setLoading(false);});return()=>cancel.abort();
   },[sourceRunId,props.data.status.rootId,props.data.status.rootEpoch,props.api]);
   React.useEffect(()=>setPreview(undefined),[key]);
   React.useEffect(()=>{if(!preview)return;const timer=setInterval(()=>setNow(Date.now()),1000);return()=>clearInterval(timer);},[preview?.token]);

@@ -1,3 +1,4 @@
+import {distribution} from '../distribution.ts';
 import type {ProtocolRefs} from '../contracts.ts';
 import type {ViewData} from './ui.tsx';
 import {isCurrentGeneralRelease} from '../evaluation/current-edition.ts';
@@ -13,7 +14,7 @@ export function isArchivedProtocol(refs:ProtocolRefs, mode:ProtocolArchive):bool
   return mode==='current' && !isCurrentGeneralRelease(refs);
 }
 
-const storageKey=(rootId:string)=>`dsh-model-coordinates:protocol-archive:${rootId}`;
+const storageKey=(rootId:string)=>`${distribution.preferencePrefix}:protocol-archive:${rootId}`;
 
 export function readProtocolArchive(rootId:string, fallback:ProtocolArchive):ProtocolArchive {
   try {

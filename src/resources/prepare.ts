@@ -9,14 +9,16 @@ import type {ProtocolDescriptor} from '../evaluation/tier-contracts.ts';
 import {readProtocolCatalog,readCatalogFile,verifyBundle,verifyBundleFiles,bundleCachePath,readBundleCache} from './catalog.ts';
 import {identityHash,canonical,protocolKey} from '../evaluation/protocol-identity.ts';
 import {previousWritingCache,PREVIOUS_WRITING_MANIFEST_SHA256} from './legacy-writing-cache.ts';
+import {distribution} from '../distribution.ts';
 
-const APPLICATION='dsh-model-coordinates';
+// Data ownership is independent of the currently installed package name.
+const APPLICATION=distribution.dataOwner;
 interface RootMarker {application:typeof APPLICATION;schemaVersion:1;rootId:string;createdAt:string}
 export type RootInspection={kind:'empty';path:string;exists:boolean}|{kind:'owned';path:string;marker:RootMarker};
 export interface ActivitySnapshot {writing:boolean;activeBatchId?:string}
 export interface RootSelection {path:string;rootId:string;created:boolean}
 export interface PreparedEnvironment {rootPath:string;resourcesPath:string;resourceVersion:string;manifestHash:string;bytes:number;preparedAt:string;preparationMs:number;cached:boolean}
-export const defaultRoot=()=>join(homedir(),'.dsh-model-coordinates');
+export const defaultRoot=()=>join(homedir(),distribution.dataDirectory);
 const fail=(code:string):never=>{throw Object.assign(new Error(code),{code});};
 const missing=(error:unknown)=>(error as NodeJS.ErrnoException).code==='ENOENT';
 const hash=(data:Buffer)=>createHash('sha256').update(data).digest('hex');
@@ -98,7 +100,7 @@ export async function prepareResources(root:string,manifest:ResourceManifest,pac
   try {
     const ready=JSON.parse(await readFile(join(destination,'.ready.json'),'utf8'));
     if(ready.manifestHash!==RESOURCE_MANIFEST_SHA256)return fail('PREPARED_VERSION_MISMATCH');
-    await verifyFiles(destination,manifest);
+    // A completed immutable installation is reusable across restarts. Fresh materialization is verified below.
     return {rootPath:root,resourcesPath:destination,resourceVersion:manifest.resourceVersion,manifestHash:RESOURCE_MANIFEST_SHA256,bytes,preparedAt:ready.preparedAt,cached:true,preparationMs:Math.round(performance.now()-started)};
   }catch(error){if(!missing(error))throw error;}
   // Reuse an intact prior runtime in place. Current questions are loaded from the installed package.
@@ -168,7 +170,8 @@ export async function prepareProtocolResources(root:string,descriptor:ProtocolDe
   }
   try{
     const ready=JSON.parse(await readCatalogFile(destination,'.ready.json').then(b=>b.toString('utf8')));
-    if(ready.manifestHash!==manifestHash)throw Error('PREPARED_VERSION_MISMATCH');await verify(destination);
+    if(ready.manifestHash!==manifestHash)throw Error('PREPARED_VERSION_MISMATCH');
+    // The ready identity is the cross-restart cache boundary; staging and first activation remain fully verified.
     return {rootPath:root,resourcesPath:destination,resourceVersion:bundle.resourceVersion,manifestHash,bytes,preparedAt:ready.preparedAt,preparationMs:Math.round(performance.now()-started),cached:true};
   }catch(error){if(!missing(error))throw error;}
   await verifyBundle(packageRoot,bundle);

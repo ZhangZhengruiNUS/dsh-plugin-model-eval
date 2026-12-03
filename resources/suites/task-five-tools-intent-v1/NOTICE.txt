@@ -1,0 +1,12 @@
+Dormant scoring candidate; not a registered protocol or a default run.
+
+This sealed worker derives from ../task-five-v3-r2/bfcl/tool_worker.py and
+reuses the pinned simulator and checker in ../task-five-v1/bfcl. Upstream
+attribution and Apache-2.0 license are in ../task-five-v1/NOTICE.txt and
+../task-five-v1/bfcl/LICENSE.
+
+Scope: multi_turn_base_5 accepts a successful read-only pwd during the
+archive-summary turn; multi_turn_base_39 accepts a correct second filename
+with a complete, consistent listing explanation. The previous workers and
+question payloads are unchanged. No answer or deployment is sent to a model
+for replay. This directory does not admit a new question set.

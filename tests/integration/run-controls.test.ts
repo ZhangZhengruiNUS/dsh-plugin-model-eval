@@ -87,6 +87,45 @@ test('multi-config ETA samples one official item per configuration, persists it,
   }finally{await queue.dispose();await store.close();}
 }));
 
+test('a transport-held run resumes at concurrency 1 after unrelated host revisions',async()=>withTempRoot(async directory=>{
+  const {path}=await switchRoot(join(directory,'data'),{writing:false}),store=await openHistory(path);
+  let notify=()=>{},revision=0,failTransport=true,calls=0,running=0,peak=0;
+  const host=createHostAdapter({scopeId:'fixture',
+    settings:{describe:()=>[{ns:'test.settings',revision,value:{baseURL:'https://test.example/v1'}}]},
+    effect(install){install();},subscribeChanges(callback){notify=callback;return ()=>{};},
+    llm:{listProviders:()=>[{id:'fixture'}],listModels:async()=>[{id:'first'}],
+      listConfigurableProviders:()=>[{provider:'fixture',settingsNs:'test.settings',settingsPath:[]}],
+      async prepareCall(config){return {config,async *stream(){
+        calls++;running++;peak=Math.max(peak,running);
+        try{
+          await new Promise(resolve=>setImmediate(resolve));
+          if(failTransport){yield {type:'finish',reason:{kind:'error',failure:{code:'TRANSPORT',message:'HTTP2 request did not get a response'}}};return;}
+          yield {type:'text-delta',index:0,text:'answer'};yield {type:'finish',reason:{kind:'stop'}};
+        }finally{running--;}
+      }};},
+    }});
+  const selected=await host.snapshot((await host.catalog())[0]!,{});
+  const queue=createQueue(store,host,registry,{general:grade},{clock:{async wait(){}}});
+  try{
+    const batch=await queue.enqueue({...request,targets:[selected],execution:{...request.execution,concurrency:4}}),[id]=batch.runIds as [string];
+    await queue.idle();
+    const held=view(queue).runControls?.[id];
+    assert.equal(held?.error?.upstreamCause,'transport');
+    assert.equal(held?.error?.upstream?.detail,'HTTP2 request did not get a response');
+    const oldCalls=calls;
+    revision++;notify();
+    await queue.setRunConcurrency(batch.batchId,id,1);
+    failTransport=false;peak=0;
+    await queue.controlRuns(batch.batchId,[id],'resume');
+    await queue.idle();
+    assert.equal(view(queue).status,'completed');
+    assert.equal(view(queue).runControls?.[id],undefined);
+    assert.equal(peak,1);
+    assert.equal(calls-oldCalls,questions.length);
+    assert.equal((await store.getRun(id)).summary.tracks.general?.graded,questions.length);
+  }finally{await queue.dispose();await store.close();}
+}));
+
 test('a deferred first question holds only its configuration and can be explicitly resumed',async()=>withTempRoot(async directory=>{
   const {path}=await switchRoot(join(directory,'data'),{writing:false});
   const store=await openHistory(path);
@@ -141,16 +180,16 @@ test('one rejected configuration is held, later models finish, and rejoin never 
     const firstAttempt=failed!.attempts[0]!;
     const diagnostic=firstAttempt.error?.upstream;
     assert.deepEqual(diagnostic,{codes:['INVALID_REQUEST','InvalidParameter.InvalidValue'],httpStatus:400,statusFromMessage:true,
-      requestId:'req_fixture_example_123',detail:'max_tokens cannot exceed 12288',detailFiltered:true});
+      requestId:'req_fixture_example_123',detail:'max_tokens cannot exceed 12288 (Authorization: [已隐藏])',detailFiltered:true});
     assert.deepEqual(view(q).runControls?.[first]?.error?.upstream,diagnostic);
     const task=await readFile(join(path,'history','maintenance','batch-'+batch.batchId+'.json'),'utf8');
-    assert.doesNotMatch(task,/Authorization|fixture-secret-do-not-store|sensitive fixture text/);
+    assert.doesNotMatch(task,/fixture-secret-do-not-store|sensitive fixture text/);
     const key=(id:string)=>createHash('sha256').update(id).digest('hex')+'.json';
     for(const file of [join('attempts',key(firstAttempt.attemptId)),join('items',key('q1'))]){
       const saved=await readFile(join(path,'history','runs',first,'details',file),'utf8');
       assert.match(saved,/req_fixture_example_123/);
       assert.match(saved,/InvalidParameter\.InvalidValue/);
-      assert.doesNotMatch(saved,/Authorization|fixture-secret-do-not-store|sensitive fixture text/);
+      assert.doesNotMatch(saved,/fixture-secret-do-not-store|sensitive fixture text/);
     }
     await q.controlRun(batch.batchId,first,'remove',false);
     assert.equal(view(q).runControls?.[first]?.state,'removed');
@@ -293,8 +332,8 @@ test('prepare failures cannot persist unrecognized credential-shaped error codes
     assert.equal(view(q).runControls?.[runId]?.state,'held');
     assert.equal(item?.attempts[0]?.error?.code,'CALL_FAILED');
     assert.equal(item?.attempts[0]?.error?.phase,'config');
-    assert.equal(item?.attempts[0]?.error?.upstream?.detail,'authentication failed');
-    assert.doesNotMatch(JSON.stringify([view(q),item]),/PRIVATE_CREDENTIAL|private\.example/);
+    assert.equal(item?.attempts[0]?.error?.upstream?.detail,'authentication failed at https://private.example');
+    assert.doesNotMatch(JSON.stringify([view(q),item]),/PRIVATE_CREDENTIAL/);
   }finally{await q.dispose();await store.close();}
 }));
 
@@ -491,6 +530,102 @@ test('parallel models honor per-model worker counts, live edits, and selected pa
   }
 }));
 
+test('batch parallelism drains without cancellation, reopens slots, and survives reload', {timeout:30000},async()=>withTempRoot(async directory=>{
+  const {path}=await switchRoot(join(directory,'data'),{writing:false});
+  let store=await openHistory(path);
+  const inFlight=new Map<string,()=>void>(),calls:string[]=[],cancelled:string[]=[];
+  let block=true;
+  const host=adapter(async input=>{
+    const key=input.target.modelId+':'+input.context.itemId;
+    calls.push(key);
+    if(block)await new Promise<void>(resolve=>{
+      const finish=()=>{input.signal.removeEventListener('abort',abort);inFlight.delete(key);resolve();};
+      const abort=()=>{cancelled.push(key);finish();};
+      inFlight.set(key,finish);input.signal.addEventListener('abort',abort,{once:true});
+    });
+    return response(input);
+  });
+  let queue=createQueue(store,host,registry,{general:grade});
+  async function until(check:()=>boolean){
+    const start=Date.now();
+    while(!check()){
+      assert.ok(Date.now()-start<7000,'waiting for expected dispatch state');
+      await new Promise(resolve=>setTimeout(resolve,12));
+    }
+  }
+  try{
+    const batch=await queue.enqueue({...request,targets:[...request.targets,target('third'),target('held')],
+      execution:{...request.execution,parallelModels:3},modelConcurrency:[1,2,1,1]});
+    const [first,second,third,held]=batch.runIds as [string,string,string,string];
+    assert.equal(batch.execution.parallelModels,3);
+    await until(()=>inFlight.size===4);
+    await queue.controlRuns(batch.batchId,[held],'hold');
+    await assert.rejects(queue.setBatchParallelModels(batch.batchId,5),{code:'INVALID_EXECUTION'});
+    await queue.setBatchParallelModels(batch.batchId,1);
+    assert.deepEqual(view(queue).activeRunIds,[first,second,third]);
+    assert.deepEqual(view(queue).drainingRunIds,[second,third]);
+    for(const [key,finish] of inFlight)if(!key.startsWith('first:'))finish();
+    await until(()=>view(queue).activeRunIds?.length===1);
+    assert.deepEqual(cancelled,[]);
+    assert.deepEqual(calls.slice().sort(),['first:q0','second:q0','second:q1','third:q0']);
+    assert.deepEqual(view(queue).runControls?.[held],{state:'held'});
+    assert.equal((await store.getRun(second)).summary.tracks.general?.graded,2);
+    assert.equal((await store.getRun(third)).summary.tracks.general?.graded,1);
+
+    await queue.setBatchParallelModels(batch.batchId,2);
+    await until(()=>inFlight.has('second:q2')&&inFlight.has('second:q3'));
+    assert.equal(view(queue).runConcurrency?.[second],2);
+    assert.deepEqual(view(queue).activeRunIds,[first,second]);
+    assert.equal(calls.filter(key=>key==='second:q0'||key==='second:q1').length,2);
+    assert(!calls.some(key=>key.startsWith('held:')));
+    await queue.pause(batch.batchId); // Intentional cancellation, not part of resizing.
+    await queue.dispose();await store.close();
+    store=await openHistory(path);await store.recover();
+    queue=createQueue(store,host,registry,{general:grade});
+    await queue.idle();
+    assert.equal(view(queue).execution.parallelModels,2);
+    assert.equal(view(queue).drainingRunIds,undefined);
+    const changes=(await store.getRun(second)).summary.executionChanges??[];
+    assert.deepEqual(changes.map(change=>[change.reason,change.before.parallelModels??1,change.after.parallelModels??1,change.after.concurrency]),
+      [['batch-parallel-models-v1',3,1,2],['batch-parallel-models-v1',1,2,2]]);
+    await queue.resume(batch.batchId);
+    await until(()=>inFlight.has('first:q0')&&inFlight.has('second:q2')&&inFlight.has('second:q3'));
+    assert.deepEqual(view(queue).activeRunIds,[first,second]);
+    assert.deepEqual(view(queue).runControls?.[held],{state:'held'});
+    block=false;
+    for(const finish of inFlight.values())finish();
+    await queue.idle();
+    assert.equal((await store.getRun(third)).summary.tracks.general?.graded,4);
+    assert(!calls.some(key=>key.startsWith('held:')));
+  }finally{
+    block=false;for(const finish of inFlight.values())finish();
+    await queue.dispose();await store.close();
+  }
+}));
+
+test('raising batch parallelism during the opening sample preserves its answer', {timeout:15000},async()=>withTempRoot(async directory=>{
+  const {path}=await switchRoot(join(directory,'data'),{writing:false}),store=await openHistory(path);
+  const sample=deferred(),second=deferred(),release=deferred(),calls:string[]=[];
+  const queue=createQueue(store,adapter(async input=>{
+    const key=input.target.modelId+':'+input.context.itemId;
+    calls.push(key);
+    if(key==='first:q0'){sample.resolve();await release.promise;assert.equal(input.signal.aborted,false);}
+    if(key==='second:q0')second.resolve();
+    return response(input);
+  }),registry,{general:grade},{sampleMultiConfigEta:true});
+  try{
+    const batch=await queue.enqueue(request);
+    await sample.promise;
+    await queue.setBatchParallelModels(batch.batchId,2);
+    await second.promise; // The next model starts before the first releases its sample slot.
+    release.resolve();await queue.idle();
+    assert.equal(view(queue).status,'completed');
+    assert.equal(view(queue).etaSamples,undefined);
+    assert.equal(calls.length,questions.length*2);
+    assert.equal(new Set(calls).size,calls.length);
+  }finally{release.resolve();await queue.dispose();await store.close();}
+}));
+
 test('selected resume of a legacy paused batch is durable and leaves other models stopped', {timeout:15000},async()=>withTempRoot(async dir=>{
   const {path}=await switchRoot(join(dir,'data'),{writing:false});
   const store=await openHistory(path);
@@ -535,6 +670,9 @@ test('the API rejects ambiguous model selections and invalid concurrency without
   assert.throws(()=>validateEnvelope(envelope('createBatch',{...create,parallelModels:3})),{code:'INVALID_REQUEST'});
   assert.throws(()=>validateEnvelope(envelope('controlRuns',{batchId,runIds:[runId,runId],operation:'resume'})),{code:'INVALID_REQUEST'});
   assert.doesNotThrow(()=>validateEnvelope(envelope('setRunConcurrency',{batchId,runId,concurrency:8})));
+  assert.doesNotThrow(()=>validateEnvelope(envelope('setBatchParallelModels',{batchId,parallelModels:2})));
+  for(const parallelModels of [0,1.5,'2',21,undefined])
+    assert.throws(()=>validateEnvelope(envelope('setBatchParallelModels',{batchId,parallelModels})),{code:'INVALID_REQUEST'});
   for(const concurrency of [0,-1,1.5,'8',Number.MAX_SAFE_INTEGER+1]){
     assert.throws(()=>validateEnvelope(envelope('setRunConcurrency',{batchId,runId,concurrency})),{code:'INVALID_REQUEST'});
     assert.throws(()=>validateEnvelope(envelope('createBatch',{...create,execution:{...create.execution,concurrency}})),{code:'INVALID_REQUEST'});

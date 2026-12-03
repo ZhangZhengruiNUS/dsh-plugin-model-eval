@@ -1,8 +1,8 @@
 import * as React from 'react';
-import {Select} from '../primitives/Select.tsx';
 import {Field,TextInput} from '../primitives/primitives.tsx';
 import {zh as t} from '../locales.ts';
 import {Disclosure} from './Disclosure.tsx';
+import {ParallelModelsField} from './ParallelModelsInput.tsx';
 import {ConcurrencyField} from './ConcurrencyInput.tsx';
 
 interface Props {
@@ -25,12 +25,9 @@ export function ExecutionSettings({concurrency,timeout,configurationCount=1,para
       <Field label={t.timeout}>
         <TextInput type="number" value={timeout} min={1} max={1800} onChange={e=>onTimeoutChange(Number(e.target.value))}/>
       </Field>
-      {configurationCount>1&&parallelModels&&onParallelModelsChange&&<Select label="同时运行的模型配置数"
-        value={parallelModels} onChange={onParallelModelsChange} options={[
-          {value:'1',label:'1 个（顺序运行）'},
-          ...Array.from({length:configurationCount-2},(_,index)=>({value:String(index+2),label:(index+2)+' 个'})),
-          {value:'all',label:'全部（'+configurationCount+' 个）'},
-        ]}/>}
+      {configurationCount>1&&parallelModels&&onParallelModelsChange&&<ParallelModelsField
+        value={parallelModels==='all'?configurationCount:Number(parallelModels)} max={configurationCount}
+        onChange={value=>onParallelModelsChange(value===configurationCount?'all':String(value))}/>}
     </div>
     {configurationCount>1&&parallelModels!=='1'&&peakCalls!==undefined&&<p className="me-help">当前设置最多同时派发 {peakCalls} 道题。</p>}
     <Disclosure kind="help" title="运行规则与重试" className="me-execution-rules">

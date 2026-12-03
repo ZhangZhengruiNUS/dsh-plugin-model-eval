@@ -1,6 +1,8 @@
 import type {BatchView,RunOperation} from '../../jobs/queue.ts';
+import {hasBatchParallelChange} from '../../jobs/execution-conditions.ts';
 import {JUDGE_ITEM_PENDING,type RunSummary} from '../../contracts.ts';
 import {Estimate,RoughEstimate} from '../components/Estimate.tsx';
+import {ParallelModelsField} from '../components/ParallelModelsInput.tsx';
 import {estimateDisplay} from '../estimation-view.ts';
 import {CountBadge,DataValue} from '../components/DataReadout.tsx';
 import {generalSchemaFor,isCurrentGeneralRelease} from '../../evaluation/current-edition.ts';
@@ -34,6 +36,7 @@ export function Progress(props:PageProps&{targetBatchId?:string|undefined}){cons
   const [pending,setPending]=React.useState<{batchId:string;runId:string;operation:RunOperation}>();
   const [batchAction,setBatchAction]=React.useState<{batchId:string;operation:'pause'|'resume'}>();
   const [selection,setSelection]=React.useState<{batchId:string;ids:Set<string>}>();
+  const parallelStatusId=React.useId();
   const targetBatchId=props.targetBatchId;
   const [tab,setTab]=React.useState<TaskTab>(
     targetBatchId&&targetBatchId!==props.data.queue.activeBatchId?'pending':'current',
@@ -106,7 +109,10 @@ export function Progress(props:PageProps&{targetBatchId?:string|undefined}){cons
     const toPause=scope.filter(id=>!batch.runControls?.[id]);
     const toResume=scope.filter(id=>!active||batch.runControls?.[id]?.state==='held');
     const canResume=toResume.length>0;
-    const customScheduling=(batch.execution.parallelModels??1)>1||Object.keys(batch.runConcurrency??{}).length>0;
+    const parallelModels=batch.execution.parallelModels??1;
+    const runningModels=batch.activeRunIds?.length??(batch.activeRunId?1:0);
+    const parallelHintId=parallelStatusId+'-'+batch.batchId;
+    const customScheduling=parallelModels>1||hasBatchParallelChange(batch)||Object.keys(batch.runConcurrency??{}).length>0;
     const canChangeJudge=incompleteRunnable.some(run=>run.tracks.writing&&run.tracks.writing.status!=='completed');
     const judgePending=batch.pendingItems?.filter(item=>item.error.code===JUDGE_ITEM_PENDING).length??0;
     const localPending=batch.pendingItems?.filter(item=>!batch.runControls?.[item.runId]&&item.error.code==='CONTEST_WALL_LIMIT').length??0;
@@ -123,6 +129,8 @@ export function Progress(props:PageProps&{targetBatchId?:string|undefined}){cons
     const controlUnavailable=active&&(!activity||activity.kind==='evaluation'&&activity.state==='running')
       ? mutationUnavailable
       : resumeUnavailable;
+    const parallelHint=batch.localRegrading?'仅补判期间不能调整。':controlUnavailable??
+      (batch.drainingRunIds?.length?`当前运行 ${runningModels} 个，正在降至 ${parallelModels} 个；已开始的题会跑完。`:undefined);
     return <section className={'me-task-detail'+(active?' me-card me-live-task':'')}>
       <div className="me-task-detail-head">
         {active&&<div>
@@ -183,6 +191,12 @@ export function Progress(props:PageProps&{targetBatchId?:string|undefined}){cons
         <p>{t.resumeHelp}</p>
         {canChangeJudge&&<p>{t.judgeChoiceHelp}</p>}
       </Disclosure>}
+      {batch.runIds.length>1&&batch.status!=='completed'&&<div className="me-batch-parallel">
+        <ParallelModelsField value={parallelModels} max={batch.runIds.length}
+          disabled={!!controlUnavailable||!!batch.localRegrading} {...(parallelHint?{describedBy:parallelHintId}:{})}
+          onChange={value=>void props.actQueue(()=>props.api('setBatchParallelModels',{batchId:batch.batchId,parallelModels:value}))}/>
+        {parallelHint&&<p id={parallelHintId} className="me-help" role="status">{parallelHint}</p>}
+      </div>}
       {runs.length>1&&ids.length>0&&<div className="me-model-bulk">
         <label><Checkbox checked={selected.length===ids.length} ref={node=>{if(node)node.indeterminate=selected.length>0&&selected.length<ids.length;}}
           onChange={event=>setSelection({batchId:batch.batchId,ids:new Set(event.target.checked?ids:[])})}/>

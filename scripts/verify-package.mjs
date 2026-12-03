@@ -7,8 +7,49 @@ import {fiveV3Projection,verifyFiveV3} from './support/five-v3-lineage.mjs';
 import {projectVerifiedScoringRevisions} from './support/scoring-revision-lineage.mjs';
 import {readFileSync} from 'node:fs';import {gunzipSync} from 'node:zlib';import {createHash} from 'node:crypto';import {fileURLToPath} from 'node:url';import {resolve} from 'node:path';
 import {assertFiveAdmission} from './support/five-lineage.mjs';
+import {loadDistribution,patchFor,titleLocales} from './distribution.mjs';
 const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
 function text(buffer,start,size){return buffer.subarray(start,start+size).toString('utf8').replace(/\0.*$/s,'');}
+
+const DISTRIBUTION_FIELDS=['packageName','apiPrefix','dataDirectory','dataOwner','preferencePrefix'];
+function channelOf(distribution){
+  assert(distribution&&typeof distribution==='object'&&!Array.isArray(distribution),'DISTRIBUTION_REQUIRED');
+  const channel={};
+  for(const field of [...DISTRIBUTION_FIELDS,'enginesDsh']){
+    const value=distribution[field];
+    assert(typeof value==='string'&&value.trim(),`DISTRIBUTION_FIELD_REQUIRED: ${field}`);
+    channel[field]=value;
+  }
+  assert(channel.apiPrefix.startsWith('/')&&channel.apiPrefix.endsWith('/'),'DISTRIBUTION_API_PREFIX');
+  assert(/^\.[^/\\]+$/.test(channel.dataDirectory),'DISTRIBUTION_DATA_DIRECTORY');
+  return channel;
+}
+function readObjectField(body,field){
+  const match=body.match(new RegExp(`(?:^|[,;{}\\s])${field}\\s*:\\s*(?:"((?:[^"\\\\]|\\\\.)*)"|'((?:[^'\\\\]|\\\\.)*)')`));
+  return match?(match[1]!==undefined?JSON.parse('"'+match[1]+'"'):match[2]):undefined;
+}
+function bundledDistributions(code){
+  const objects=[];
+  for(const match of code.matchAll(/\{([^{}]*)\}/g)){
+    const body=match[1],candidate={};
+    for(const field of DISTRIBUTION_FIELDS){
+      const value=readObjectField(body,field);
+      if(value!==undefined)candidate[field]=value;
+    }
+    if(DISTRIBUTION_FIELDS.every(field=>field in candidate))objects.push(candidate);
+  }
+  return objects;
+}
+const sameDistribution=(a,b)=>DISTRIBUTION_FIELDS.every(field=>a[field]===b[field]);
+// The esbuild build injects the channel identity as a JSON object literal via
+// define, next to the bundled public fallback from channels/public.json. Every
+// embedded identity must be the expected channel or that immutable fallback.
+function verifyBundledDistribution(label,code,expected,publicChannel){
+  const objects=bundledDistributions(code);
+  assert(objects.length>=1,`${label}_DISTRIBUTION_EMBED_MISSING`);
+  for(const object of objects)assert(sameDistribution(object,expected)||sameDistribution(object,publicChannel),`${label}_DISTRIBUTION_FOREIGN: ${JSON.stringify(object)}`);
+  assert(objects.some(object=>sameDistribution(object,expected)),`${label}_DISTRIBUTION_EXPECTED_MISSING`);
+}
 export function unpackTar(bytes){
   const raw=gunzipSync(bytes),entries=new Map();let offset=0,pax={};
   while(offset+512<=raw.length){const head=raw.subarray(offset,offset+512);if(head.every(x=>x===0))break;
@@ -21,19 +62,31 @@ export function unpackTar(bytes){
     offset+=512+Math.ceil(size/512)*512;
   }return entries;
 }
-export function verifyPackage(path){
+export async function verifyPackage(path,expectedDistribution){
+  const publicChannel=channelOf(await loadDistribution());
+  const expected=channelOf(expectedDistribution??publicChannel);
   const bytes=readFileSync(path),entries=unpackTar(bytes),get=name=>{const value=entries.get('package/'+name);if(!value)throw new Error('PACKAGE_FILE_MISSING: '+name);return value;};
-  const pkg=JSON.parse(get('package.json'));if(pkg.name!=='dsh-model-coordinates'||pkg.type!=='module'||Object.keys(pkg.dependencies??{}).length||['preinstall','install','postinstall','prepare'].some(x=>pkg.scripts?.[x]))throw new Error('PACKAGE_CONTRACT');
-  const patch=get('cordis.patch.yml').toString(),client=get('lib/client.js').toString(),host=get('lib/index.js').toString(),locale=JSON.parse(get('locale/zh-CN.json'));
-  if(!patch.includes(`name: '${pkg.name}'`)||!client.includes(`id:${JSON.stringify(pkg.name)}`)||!locale.meta.title||!locale.meta.description)throw new Error('PACKAGE_IDENTITY');
+  const pkg=JSON.parse(get('package.json'));if(pkg.name!==expected.packageName||pkg.type!=='module'||Object.keys(pkg.dependencies??{}).length||['preinstall','install','postinstall','prepare'].some(x=>pkg.scripts?.[x]))throw new Error('PACKAGE_CONTRACT');
+  const patch=get('cordis.patch.yml').toString(),client=get('lib/client.js').toString(),host=get('lib/index.js').toString();
+  if(patch.replaceAll('\r\n','\n')!==patchFor(expected)||!client.includes(`id:${JSON.stringify(pkg.name)}`))throw new Error('PACKAGE_IDENTITY');
+  for(const locale of titleLocales){
+    const path=`locale/${locale}.json`;
+    const source=JSON.parse(readFileSync(new URL(`../${path}`,import.meta.url),'utf8'));
+    assert(source.meta?.title&&source.meta?.description,`PACKAGE_LOCALE_SOURCE: ${locale}`);
+    const title=expectedDistribution?.localeTitles?.[locale]??source.meta.title;
+    const packed=JSON.parse(get(path));
+    assert.equal(packed.meta?.title,title,`PACKAGE_LOCALE_TITLE: ${locale}`);
+    assert.deepEqual(packed,{...source,meta:{...source.meta,title}},`PACKAGE_LOCALE_CONTENT: ${locale}`);
+  }
   if(!client.includes('require("react")')||client.includes('react-dom/client')||client.includes('createRoot('))throw new Error('HOST_REACT_CONTRACT');
+  verifyBundledDistribution('HOST',host,expected,publicChannel);
+  verifyBundledDistribution('CLIENT',client,expected,publicChannel);
   const manifestBytes=get('resources/manifest.json'),manifest=JSON.parse(manifestBytes);if(manifest.gates.runtime!=='passed'||!host.includes(hash(manifestBytes)))throw new Error('MANIFEST_PIN');
   for(const file of manifest.files){const packed=get('resources/'+file.path);if(packed.length!==file.size||hash(packed)!==file.sha256)throw new Error('RESOURCE_PACKAGE_MISMATCH: '+file.path);}
   verifyWritingResources(get,manifest);
   const sourcePackage=JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8'));
   assert.equal(pkg.version,sourcePackage.version,'PACKAGE_VERSION');
-  assert(typeof sourcePackage.engines?.dsh==='string'&&sourcePackage.engines.dsh.trim(),'DSH_COMPATIBILITY_REQUIRED');
-  assert.equal(pkg.engines?.dsh,sourcePackage.engines.dsh,'DSH_COMPATIBILITY');
+  assert.equal(pkg.engines?.dsh,expected.enginesDsh,'DSH_COMPATIBILITY');
   const tiers=verifyTierResources(get,host,manifest,entries);
   const diagnosticPaths=[...entries.keys()].filter(path=>path.startsWith('package/resources/diagnostics/contest/'));
   let diagnostics;
@@ -44,8 +97,8 @@ export function verifyPackage(path){
     if(!host.includes(hash(raw))||driver.schemaVersion!==1||driver.kind!=='contest'||driver.files?.length!==1||driver.files[0].path!=='execute_contest_wasi.py'||driver.files[0].sha256!==hash(code))throw Error('DIAGNOSTIC_PACKAGE_PIN');
     diagnostics={files:2,manifestSha256:hash(raw),driverSha256:hash(code)};
   }
-  for(const path of entries.keys())if(/(?:^|\/)(?:\.npmrc|\.env(?:\.[^/]*)?|\.git|node_modules|\.local|\.superpowers|AGENTS\.md|MEMORY\.md|WORKPOOL\.md)(?:\/|$)/i.test(path)||path.startsWith('package/tests/')||path.startsWith('package/docs/policies/'))throw new Error('FORBIDDEN_PACKAGE_FILE');
-  return {entries,report:{schemaVersion:1,status:'passed',name:pkg.name,version:pkg.version,sha256:hash(bytes),compressedBytes:bytes.length,unpackedBytes:[...entries.values()].reduce((n,x)=>n+x.length,0),resourceBytes:manifest.files.reduce((n,x)=>n+x.size,0),files:entries.size,resourceManifestSha256:hash(manifestBytes),runtimeDependencies:0,tiers,...(diagnostics?{diagnostics}:{})}};
+  for(const path of entries.keys())if(/(?:^|\/)(?:\.npmrc|\.env(?:\.[^\/]*)?|\.git|node_modules|\.local|\.superpowers|AGENTS\.md|MEMORY\.md|WORKPOOL\.md)(?:\/|$)/i.test(path)||path.startsWith('package/tests/')||path.startsWith('package/docs/policies/'))throw new Error('FORBIDDEN_PACKAGE_FILE');
+  return {entries,report:{schemaVersion:1,status:'passed',name:pkg.name,version:pkg.version,sha256:hash(bytes),compressedBytes:bytes.length,unpackedBytes:[...entries.values()].reduce((n,x)=>n+x.length,0),resourceBytes:manifest.files.reduce((n,x)=>n+x.size,0),files:entries.size,resourceManifestSha256:hash(manifestBytes),runtimeDependencies:0,distribution:expected,tiers,...(diagnostics?{diagnostics}:{})}};
 }
 function verifyWritingResources(get,manifest){
   assert.equal(manifest.writingId,CURRENT_WRITING_ID,'WRITING_PACKAGE_VERSION');
@@ -162,4 +215,9 @@ function verifyLocalArchiveCatalog(catalog,get,manifest,entries,catalogSha256){
   return {catalogSha256,writingId:manifest.writingId,archivedLocalBundles:[...localOnly],originalQuestions:originals.length,
     protocols:active.map(entry=>({refs:entry.refs,tier:entry.general.tier,count:entry.questionCount,definitionHash:entry.general.definitionHash}))};
 }
-if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){try{process.stdout.write(JSON.stringify(verifyPackage(process.argv[2]).report,null,2)+'\n');}catch(error){process.stderr.write(error.message+'\n');process.exitCode=1;}}
+if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){try{
+  const [tarball,profilePath]=process.argv.slice(2);
+  if(!tarball)throw new Error('USAGE: node scripts/verify-package.mjs <package.tgz> [.local/channels/<profile>.json]');
+  const expected=profilePath===undefined?undefined:await loadDistribution(profilePath);
+  process.stdout.write(JSON.stringify((await verifyPackage(tarball,expected)).report,null,2)+'\n');
+}catch(error){process.stderr.write(error.message+'\n');process.exitCode=1;}}

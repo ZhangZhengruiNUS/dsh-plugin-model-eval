@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { GeneratedAnswer, GenerationInput, HostAdapter, JsonValue, ModelChoice, ParamValue, TargetSnapshot, TechnicalError } from '../contracts.ts';
+import type { GeneratedAnswer, GenerationInput, HostAdapter, JsonValue, ModelChoice, ModelReasoningOptions, ParamValue, TargetSnapshot, TechnicalError } from '../contracts.ts';
 import { fingerprintTarget } from '../model/identity.ts';
 import {nativeToolTurn} from './tool-turn.ts';
 import {captureUpstreamDiagnostic,configFailureCodes,diagnosticBlocksRetry,hasInferredOverload,upstreamFailureCause} from './upstream-error.ts';
@@ -17,18 +17,35 @@ export type DshChunk = {type:'text-delta';index:number;text:string}
   | {type:'tool-call-delta';index:number;id?:string;name?:string;argumentsDelta?:string}
   | {type:'block-start'|'reasoning-delta';index:number};
 interface ProviderDirectory {provider:string;settingsNs:string;settingsPath:readonly string[];defaultBaseURL?:string;baseURLEnv?:readonly string[]}
+type DshCallControls=Omit<DshCallConfig,'provider'|'model'>;
+type ConfigureCall=(controls:Readonly<DshCallControls>,model:Readonly<{reasoning?:ModelReasoningOptions}>)=>DshCallControls;
 export interface AdapterContext {
   scopeId:string;
   settings:{describe(options:{redactSecrets:true}):{ns:string;revision:number;value:unknown}[]};
   llm:{listProviders():{id:string;name?:string}[];listModels(provider:string):Promise<{id:string;name?:string}[]>;
     listConfigurableProviders():ProviderDirectory[];
-    prepareCall(config:DshCallConfig,signal?:AbortSignal):Promise<{config:DshCallConfig;stream(options:DshGenerateOptions):AsyncIterable<DshChunk>}>};
+    prepareCall(config:DshCallConfig,signal?:AbortSignal,configure?:ConfigureCall):Promise<{config:DshCallConfig;stream(options:DshGenerateOptions):AsyncIterable<DshChunk>}>};
   subscribeChanges?(callback:()=>void):()=>void;
   effect?(install:()=>()=>void,label?:string):unknown;
 }
 const FIELDS=['temperature','maxTokens','reasoningEffort','stop'] as const;
 type Field=typeof FIELDS[number];
-function fault(code:string):never {throw Object.assign(new Error(code),{code});}
+function fault(code:string,message=code):never {throw Object.assign(new Error(message),{code});}
+const paramKey=(value:ParamValue|undefined)=>JSON.stringify(value?.state==='known'?['known',value.value]:[value?.state]);
+function verifyTarget(saved:TargetSnapshot,current:TargetSnapshot):void {
+  if(fingerprintTarget(saved)===fingerprintTarget(current)){
+    if(saved.routeTarget.state==='known')return;
+    const prior=saved.origin,next=current.origin;
+    if(prior&&next&&prior.adapterInstance===next.adapterInstance&&prior.adapterEpoch===next.adapterEpoch&&
+      prior.settingsNs===next.settingsNs&&prior.settingsRevision===next.settingsRevision)return;
+    fault('TARGET_CHANGED','无法确认当前模型仍使用本轮原来的服务地址，未发出请求。请另建评测。');
+  }
+  const fields=[...(saved.scopeId!==current.scopeId?['宿主配置来源']:[]),
+    ...(saved.providerId!==current.providerId||saved.modelId!==current.modelId?['供应商或模型']:[]),
+    ...(paramKey(saved.routeTarget)!==paramKey(current.routeTarget)?['服务地址']:[]),
+    ...FIELDS.filter(field=>paramKey(saved.controls[field])!==paramKey(current.controls[field]))];
+  fault('TARGET_CHANGED',`本轮保存的模型配置与当前配置不一致${fields.length?'：'+fields.join('、'):''}。恢复原配置后可继续；如要使用新配置，请另建评测。`);
+}
 function assign(config:DshCallConfig,field:Field,value:JsonValue):void {
   if (field==='temperature') {if (typeof value!=='number'||!Number.isFinite(value)||value<0)fault('INVALID_PARAMETER');config.temperature=value;}
   else if (field==='maxTokens') {if (typeof value!=='number'||!Number.isSafeInteger(value)||value<=0)fault('INVALID_PARAMETER');config.maxTokens=value;}
@@ -39,6 +56,8 @@ function safeFailure(failure:Failure|undefined,phase:'answer'|'judge',sawOutput=
   const allowed=new Set([...configFailureCodes,'NETWORK_ERROR','TIMEOUT','LLM_STREAM_IDLE_TIMEOUT','RATE_LIMIT','RATE_LIMITED','OVERLOADED','SERVICE_UNAVAILABLE','AUTHENTICATION_ERROR','AUTHENTICATION_FAILED','PERMISSION_DENIED','INVALID_REQUEST','MODEL_NOT_FOUND','ABORTED','INCOMPLETE_STREAM']);
   const status=failure?.status, retryAfterMs=failure?.providerRetryAfterMs;
   const providerCode=failure?.code;
+  if(providerCode==='TARGET_CHANGED')return {code:'TARGET_CHANGED',phase:'config',retryable:false,
+    message:'模型配置不一致，未发出请求。',upstream:captureUpstreamDiagnostic(failure)!};
   const code=status===403?'PERMISSION_DENIED':status===401||providerCode==='AUTH'?'AUTHENTICATION_ERROR':
     providerCode&&allowed.has(providerCode)?providerCode:'UPSTREAM_ERROR';
   const authenticationError=['AUTHENTICATION_ERROR','AUTHENTICATION_FAILED','PERMISSION_DENIED'].includes(code);
@@ -94,7 +113,7 @@ export function createHostAdapter(ctx:AdapterContext):HostAdapter {
     }
     return {target,ns:entry.settingsNs,...(descriptor?{revision:descriptor.revision}:{})};
   }
-  async function prepare(choice:ModelChoice,overrides:Record<string,ParamValue>,signal?:AbortSignal) {
+  async function prepare(choice:ModelChoice,overrides:Record<string,ParamValue>,signal?:AbortSignal,configure?:ConfigureCall) {
     if (!known.size)await catalog();
     if (choice.scopeId!==ctx.scopeId||!known.has(key(choice.providerId,choice.modelId)))fault('MODEL_NOT_CONFIGURED');
     const config:DshCallConfig={provider:choice.providerId,model:choice.modelId};
@@ -104,34 +123,51 @@ export function createHostAdapter(ctx:AdapterContext):HostAdapter {
       else if (param.state!=='unset')fault('UNKNOWN_PARAMETER_OVERRIDE');
     }
     const before=route(choice.providerId),capturedEpoch=epoch;
-    const prepared=await ctx.llm.prepareCall(config,signal);
+    const prepared=await ctx.llm.prepareCall(config,signal,configure);
     const after=route(choice.providerId);
-    if (capturedEpoch!==epoch||before.revision!==after.revision)fault('TARGET_CHANGED');
+    if (paramKey(before.target)!==paramKey(after.target)||before.ns!==after.ns||
+      before.target.state!=='known'&&(capturedEpoch!==epoch||before.revision!==after.revision))
+      fault('TARGET_CHANGED','准备调用时模型服务地址或配置来源发生变化，请重试。');
     const controls:Record<string,ParamValue>={};
     for (const field of FIELDS) {
       const value=prepared.config[field];
       controls[field]=value===undefined?{state:'unset'}:{state:'known',value,source:overrides[field]?.state==='known'?'override':'adapter'};
     }
     const target:TargetSnapshot={scopeId:ctx.scopeId,providerId:choice.providerId,modelId:choice.modelId,routeTarget:after.target,controls,
-      origin:{adapterInstance:instance,adapterEpoch:capturedEpoch,...(after.ns?{settingsNs:after.ns}:{}),...(after.revision!==undefined?{settingsRevision:after.revision}:{})}};
+      origin:{adapterInstance:instance,adapterEpoch:epoch,...(after.ns?{settingsNs:after.ns}:{}),...(after.revision!==undefined?{settingsRevision:after.revision}:{})}};
     fingerprintTarget(target);
-    return {prepared,target,revision:after.revision,capturedEpoch};
+    return {prepared,target};
+  }
+  async function prepareSaved(saved:TargetSnapshot,signal:AbortSignal){
+    if(saved.scopeId!==ctx.scopeId)fault('TARGET_CHANGED','本轮保存的宿主配置来源与当前宿主不同。请回到原宿主继续，或另建评测。');
+    const choice:ModelChoice={scopeId:saved.scopeId,providerId:saved.providerId,modelId:saved.modelId,displayName:saved.modelId,capabilities:{}};
+    const current=await prepare(choice,saved.controls,signal);
+    if(saved.deployment)current.target.deployment=structuredClone(saved.deployment);
+    // Settings events invalidate discovery, not saved runs. DSH pins each prepared
+    // stream to its resolved adapter generation; compare the actual request instead.
+    verifyTarget(saved,current.target);
+    return current.prepared;
   }
   const generateTurn=nativeToolTurn(async input=>{
-    const choice:ModelChoice={scopeId:input.target.scopeId,providerId:input.target.providerId,modelId:input.target.modelId,displayName:input.target.modelId,capabilities:{}};
-    const origin=input.target.origin,before=route(choice.providerId);if(origin?.adapterInstance===instance&&(origin.adapterEpoch!==epoch||origin.settingsRevision!==before.revision))fault('TARGET_CHANGED');
-    const current=await prepare(choice,input.target.controls,input.signal);if(input.target.deployment)current.target.deployment=structuredClone(input.target.deployment);
-    if(fingerprintTarget(input.target)!==fingerprintTarget(current.target))fault('TARGET_CHANGED');return {config:current.prepared.config,stream:options=>current.prepared.stream(options),unchanged:()=>current.capturedEpoch===epoch&&current.revision===route(choice.providerId).revision};
+    const prepared=await prepareSaved(input.target,input.signal);
+    return {config:prepared.config,stream:options=>prepared.stream(options)};
   },(error,sawOutput)=>safeFailure(error as Failure,'answer',sawOutput));
   return {catalog,generateTurn,async snapshot(choice,overrides){return (await prepare(choice,overrides)).target;},
+    async snapshotWithOptions(choice,overrides){
+      let reasoning:ModelReasoningOptions|undefined;
+      // Read the same adapter generation that resolves defaults and validates overrides.
+      const {target}=await prepare(choice,overrides,undefined,(controls,model)=>{
+        if(model.reasoning?.efforts.length){
+          const {efforts,defaultEffort}=model.reasoning;
+          reasoning={efforts:efforts.map(({id,name})=>({id,name})),...(defaultEffort===undefined?{}:{defaultEffort})};
+        }
+        return controls;
+      });
+      return {target,...(reasoning?{reasoning}:{})};
+    },
     async generateOnce(input:GenerationInput):Promise<GeneratedAnswer> {
       const invocationStarted=performance.now();
-      const choice:ModelChoice={scopeId:input.target.scopeId,providerId:input.target.providerId,modelId:input.target.modelId,displayName:input.target.modelId,capabilities:{}};
-      const before=route(choice.providerId),origin=input.target.origin;
-      if (origin?.adapterInstance===instance&&(origin.adapterEpoch!==epoch||origin.settingsRevision!==before.revision))fault('TARGET_CHANGED');
-      const current=await prepare(choice,input.target.controls,input.signal);
-      if (input.target.deployment)current.target.deployment=structuredClone(input.target.deployment);
-      if (fingerprintTarget(input.target)!==fingerprintTarget(current.target))fault('TARGET_CHANGED');
+      const prepared=await prepareSaved(input.target,input.signal);
       const system=input.messages.filter(x=>x.role==='system').map(x=>x.content).join('\n\n');
       if (input.messages.some(x=>x.role==='assistant'))fault('UNSUPPORTED_PROMPT_ROLE');
       const messages=input.messages.filter(x=>x.role==='user').map(x=>({role:'user' as const,content:[{type:'text' as const,text:x.content}]}));
@@ -140,7 +176,7 @@ export function createHostAdapter(ctx:AdapterContext):HostAdapter {
       const blocks=new Map<number,string>();let complete=false,truncated=false,sawOutput=false,error:TechnicalError|undefined;
       try {
         observations.textReceived=false;
-        for await (const chunk of current.prepared.stream({...current.prepared.config,messages,...(system?{system}:{}),signal:input.signal,purpose:'model-evaluation'})) {
+        for await (const chunk of prepared.stream({...prepared.config,messages,...(system?{system}:{}),signal:input.signal,purpose:'model-evaluation'})) {
           sawOutput||=chunkHasModelOutput(chunk);
           const hasText=chunkHasText(chunk);
           if(hasText)observations.textReceived=true;
@@ -168,9 +204,6 @@ export function createHostAdapter(ctx:AdapterContext):HostAdapter {
       observations.endedAt=new Date().toISOString();
       const upstream=error?.upstream;
       if (input.signal.aborted) {complete=false;error=safeFailure({code:'ABORTED'},input.context.phase);}
-      if (current.capturedEpoch!==epoch||current.revision!==route(choice.providerId).revision) {
-        complete=false;error={code:'TARGET_CHANGED',phase:'config',retryable:false,message:'宿主配置已变化，请核对后创建新运行。'};
-      }
       if (!complete&&!error)error=safeFailure({code:'INCOMPLETE_STREAM'},input.context.phase);
       if(error&&upstream)error={...error,upstream};
       return {text:[...blocks.values()].join(''),complete,truncated,observations,...(error?{error}:{})};

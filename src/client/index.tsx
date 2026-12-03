@@ -1,8 +1,9 @@
 import * as React from 'react';
 import {App} from './App.tsx';
 import {BrandIcon} from './ui.tsx';
+import {distribution} from '../distribution.ts';
 
-const PANEL = 'dsh-model-coordinates';
+const PANEL = distribution.packageName;
 interface ClientContext {
   slots: {
     inject(slot: string, install: () => unknown): unknown;

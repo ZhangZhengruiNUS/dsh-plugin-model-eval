@@ -26,7 +26,7 @@ export async function readResourceManifest(root: string): Promise<ResourceManife
   return manifest;
 }
 export async function loadProtocolSet(resourceRoot: string): Promise<ProtocolSet> {
-  const root = resolve(resourceRoot), manifest = await readResourceManifest(root);
+  const root = await realpath(resolve(resourceRoot)), manifest = await readResourceManifest(root);
   const seen = new Set<string>();
   const datasetPaths = new Set(manifest.datasets.map(dataset=>dataset.path));
   const datasetBytes = new Map<string,Buffer>();

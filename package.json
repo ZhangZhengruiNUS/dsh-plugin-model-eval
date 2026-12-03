@@ -22,7 +22,8 @@
     "test:integration": "node scripts/test.mjs integration",
     "test:ui": "playwright test",
     "typecheck": "tsc --noEmit",
-    "build": "node scripts/build.mjs"
+    "build": "node scripts/build.mjs",
+    "pack:channel": "node scripts/package-channel.mjs"
   },
   "devDependencies": {
     "@playwright/test": "1.56.1",

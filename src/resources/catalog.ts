@@ -10,8 +10,14 @@ import {generalReleaseFor,generalSchemaFor} from '../evaluation/current-edition.
 export interface CatalogEntry extends ProtocolDescriptor {bundleId:string}
 export interface ResourceCatalog {schemaVersion:1;legacyRefs:ProtocolRefs;bundles:ProtocolBundle[];entries:CatalogEntry[];localOnlyBundles?:string[]}
 export const bytesHash=(data:Buffer|string)=>createHash('sha256').update(data).digest('hex');
+/** Resolve the installer-owned directory link, without following links within the package. */
+export async function resolvePackagedResources(packageRoot:string):Promise<string>{
+  return join(await realpath(resolve(packageRoot)),'resources');
+}
 export async function readCatalogFile(resourceRoot:string,path:string):Promise<Buffer> {
-  const root=resolve(resourceRoot);
+  // Bundle installation may itself be a directory junction (local preview packages).
+  // Canonicalize that trusted root once; links below resources are still rejected.
+  const root=await realpath(resolve(resourceRoot));
   if(!path||isAbsolute(path)||path.includes('\\')||path.includes(':')||path.split('/').some(p=>!p||p==='.'||p==='..'))throw Error('INVALID_RESOURCE_PATH');
   let current=root;
   for(const part of ['',...path.split('/')]){

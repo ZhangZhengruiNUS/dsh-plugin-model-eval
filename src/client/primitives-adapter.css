@@ -18,6 +18,7 @@
 .model-eval[data-dsh-ui] .me-result-protocol{max-width:340px;}
 .model-eval[data-dsh-ui] .me-result-protocol>.dsh-select{flex:1;min-width:0;}
 .model-eval[data-dsh-ui] .me-fields>.dsh-select{min-width:0;}
+.model-eval[data-dsh-ui] .me-fields>.me-reasoning-select{max-width:16rem;}
 .model-eval[data-dsh-ui] .me-result-search input{padding-left:35px;padding-right:36px;}
 .model-eval[data-dsh-ui] input.dsh-input[aria-invalid=true]{border-color:var(--ui-danger);}
 .model-eval[data-dsh-ui] .me-button.dsh-button-danger:not(.primary):not(.text){border-color:var(--ui-danger);color:var(--ui-danger);}

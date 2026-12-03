@@ -11,10 +11,12 @@ import {Disclosure} from '../components/Disclosure.tsx';
 import {EvaluationBasis,WritingEvaluationBasis} from '../components/EvaluationBasis.tsx';
 import {SpeedPreview,type SpeedPayload,type SpeedPreviewSession} from '../components/SpeedPreview.tsx';
 import {ModelSelect} from '../components/ModelSelect.tsx';
+import {Select} from '../primitives/Select.tsx';
 import {LocalPreparationNotice,PreparationNotice} from '../components/PreparationNotice.tsx';
 import {DEFAULT_SPEED_SECONDS} from '../../speed/budget.ts';
-import * as React from 'react';import type {ModelChoice,ParamValue,TargetSnapshot,Track} from '../../contracts.ts';import type {ClientApi} from '../api.ts';import {zh as t} from '../locales.ts';import {ActionButton,activityUnavailable,Button,Modal,type LocalPreparation,type PageProps} from '../ui.tsx';
-export interface Draft {id:string;concurrency?:string|undefined;model:string;deployment:string;fields:Record<string,string>;snapshot?:{handle:string;target:TargetSnapshot}}
+import {DEFAULT_RUN_CONCURRENCY} from '../../contracts.ts';
+import * as React from 'react';import type {ModelChoice,ModelConfigurationSnapshot,ParamValue,Track} from '../../contracts.ts';import type {ClientApi} from '../api.ts';import {zh as t} from '../locales.ts';import {ActionButton,activityUnavailable,Button,Modal,type LocalPreparation,type PageProps} from '../ui.tsx';
+export interface Draft {id:string;concurrency?:string|undefined;model:string;deployment:string;fields:Record<string,string>;snapshot?:ModelConfigurationSnapshot}
 export interface BackgroundSpeedDraft {
   session:SpeedPreviewSession;
   drafts:Draft[];
@@ -32,10 +34,27 @@ export const emptyDraft=():Draft=>({id:crypto.randomUUID(),model:'',deployment:'
 const fields=['temperature','maxTokens','reasoningEffort','stop'] as const;
 export function ConfigEditor({draft,models,modelsLoading=false,api,change,reportError,label,defaultModelLabel}:{draft:Draft;models:ModelChoice[];modelsLoading?:boolean;api:ClientApi;change(draft:Draft):void;reportError(message:string):void;label:string;defaultModelLabel?:string|undefined}){
   const [loading,setLoading]=React.useState(false);const generation=React.useRef(0);
-  async function select(model:string){if(model===draft.model&&draft.snapshot)return;reportError('');const id=++generation.current;const {snapshot:_previous,...base}=draft;change({...base,model,deployment:'',fields:{}});if(!model)return;setLoading(true);try{const [providerId,modelId]=JSON.parse(model);const snapshot=await api<{handle:string;target:TargetSnapshot}>('snapshot',{providerId,modelId});if(id===generation.current)change({...draft,model,deployment:'',fields:{},snapshot});}catch(error){reportError((error as Error).message);}finally{if(id===generation.current)setLoading(false);}}
+  async function select(model:string){if(model===draft.model&&draft.snapshot)return;reportError('');const id=++generation.current;const {snapshot:_previous,...base}=draft;change({...base,model,deployment:'',fields:{}});if(!model)return;setLoading(true);try{const [providerId,modelId]=JSON.parse(model);const snapshot=await api<ModelConfigurationSnapshot>('snapshot',{providerId,modelId});if(id===generation.current)change({...draft,model,deployment:'',fields:{},snapshot});}catch(error){reportError((error as Error).message);}finally{if(id===generation.current)setLoading(false);}}
   const edited=Object.keys(draft.fields).length;
   return <div className="me-config-editor"><ModelSelect label={label} value={draft.model} models={models} onChange={model=>void select(model)} disabled={loading||modelsLoading} placeholder={modelsLoading?'正在读取模型…':loading?t.loading:'请选择'} {...(defaultModelLabel?{defaultLabel:defaultModelLabel}:{})}/>{!modelsLoading&&!models.length&&<p className="me-help">{t.noModels}</p>}
-  {draft.snapshot&&<><Field label={t.configNoteOptional} hint={t.configNoteHint}><TextInput maxLength={100} value={draft.deployment} onChange={e=>change({...draft,deployment:e.target.value})} placeholder={t.configNotePlaceholder}/></Field><Disclosure kind="settings" title={t.params} value={edited?"已调整 "+edited+" 项":"沿用宿主设置"}><p className="me-help">{t.defaults}</p><div className="me-fields">{fields.map(key=>{const p=draft.snapshot!.target.controls[key],value=draft.fields[key]??(p?.state==='known'?typeof p.value==='string'?p.value:JSON.stringify(p.value):'');return <label key={key}>{t[key]}<TextInput type={key==='temperature'||key==='maxTokens'?'number':'text'} step={key==='temperature'?'0.1':'1'} min={key==='temperature'?0:key==='maxTokens'?1:undefined} value={value} onChange={e=>change({...draft,fields:{...draft.fields,[key]:e.target.value}})} placeholder={t.inherit} aria-label={t[key]} aria-describedby={draft.id+'-'+key+'-help'}/><small id={draft.id+'-'+key+'-help'} className="me-param-help">{t.parameterHelp[key]}</small></label>;})}</div></Disclosure></>}
+  {draft.snapshot&&<><Field label={t.configNoteOptional} hint={t.configNoteHint}><TextInput maxLength={100} value={draft.deployment} onChange={e=>change({...draft,deployment:e.target.value})} placeholder={t.configNotePlaceholder}/></Field><Disclosure kind="settings" title={t.params} value={edited?"已调整 "+edited+" 项":"沿用宿主设置"}><p className="me-help">{t.defaults}</p><div className="me-fields">{fields.map(key=>{
+     const p=draft.snapshot!.target.controls[key];
+     if(key==='reasoningEffort'){
+       const reasoning=draft.snapshot!.reasoning;
+       if(!reasoning?.efforts.length)return null;
+       const defaultName=reasoning.efforts.find(effort=>effort.id===reasoning.defaultEffort)?.name;
+       return <Select key={key} className="me-reasoning-select" label={t.reasoningEffort} value={draft.fields[key]??''}
+         options={[{value:'',label:defaultName?`沿用宿主默认值（${defaultName}）`:'沿用宿主默认值'},
+           ...reasoning.efforts.map(({id,name})=>({value:id,label:name}))]}
+         onChange={value=>{
+           const next={...draft.fields};
+           // A snapshot seeded from a prior run may already carry an override.
+           if(value||p?.state==='known'&&p.source==='override')next[key]=value;
+           else delete next[key];
+           change({...draft,fields:next});
+         }}/>;
+     }
+     const value=draft.fields[key]??(p?.state==='known'?typeof p.value==='string'?p.value:JSON.stringify(p.value):'');return <label key={key}>{t[key]}<TextInput type={key==='temperature'||key==='maxTokens'?'number':'text'} step={key==='temperature'?'0.1':'1'} min={key==='temperature'?0:key==='maxTokens'?1:undefined} value={value} onChange={e=>change({...draft,fields:{...draft.fields,[key]:e.target.value}})} placeholder={t.inherit} aria-label={t[key]} aria-describedby={draft.id+'-'+key+'-help'}/><small id={draft.id+'-'+key+'-help'} className="me-param-help">{t.parameterHelp[key]}</small></label>;})}</div></Disclosure></>}
   </div>;
 }
 export async function resolveDraft(api:ClientApi,draft:Draft,signal?:AbortSignal):Promise<string>{
@@ -101,7 +120,7 @@ export function NewRun({onClose,onBackground,saved,preparation,onRetryPreparatio
  const [judge,setJudge]=React.useState(()=>saved?.judge??emptyDraft());
  const useEvaluationConfigAsJudge=drafts.length===1&&!judge.model;
  const judgeReady=useEvaluationConfigAsJudge?!!drafts[0]?.snapshot:!!judge.snapshot;
- const [concurrencyInput,setConcurrency]=React.useState(saved?.concurrency??'4'),[timeout,setTimeoutValue]=React.useState(saved?.timeout??300);
+ const [concurrencyInput,setConcurrency]=React.useState(saved?.concurrency??String(DEFAULT_RUN_CONCURRENCY)),[timeout,setTimeoutValue]=React.useState(saved?.timeout??300);
  const concurrency=parseConcurrency(concurrencyInput);
  const [speedBudget,setSpeedBudget]=React.useState(saved?.speedBudget??String(DEFAULT_SPEED_SECONDS));
  const [error,setError]=React.useState(''),[preview,setPreview]=React.useState<{key:string;id:string}>();

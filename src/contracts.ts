@@ -20,9 +20,20 @@ export interface ModelChoice {
 export interface GenerationInput { target: TargetSnapshot; messages: readonly PromptMessage[]; signal: AbortSignal;onActivity?:()=>void;
   context: { attemptId: string; itemId: string; track: Track; phase: 'answer' | 'judge' } }
 export interface GeneratedAnswer { text: string; complete: boolean; truncated: boolean; observations: AttemptObservation; error?: TechnicalError }
+/** Picker metadata only; never part of the recorded evaluation target. */
+export interface ModelReasoningOptions {
+  efforts: readonly {id:string;name:string}[];
+  defaultEffort?:string;
+}
+export interface TargetConfiguration {
+  target:TargetSnapshot;
+  reasoning?:ModelReasoningOptions;
+}
+export interface ModelConfigurationSnapshot extends TargetConfiguration {handle:string}
 export interface HostAdapter {
   catalog(): Promise<ModelChoice[]>;
   snapshot(choice: ModelChoice, overrides: Record<string, ParamValue>): Promise<TargetSnapshot>;
+  snapshotWithOptions?(choice: ModelChoice, overrides: Record<string, ParamValue>): Promise<TargetConfiguration>;
   generateOnce(input: GenerationInput): Promise<GeneratedAnswer>;
   generateTurn?:HostToolAdapter['generateTurn'];
 }
@@ -80,6 +91,7 @@ export type GradeResult =
       assessment: { method: 'model'; judge: JudgeSnapshot } | { method: 'local-rule'; ruleId: 'empty-answer-v1' } }
   | { kind: 'technical-missing'; track: Track; itemId: string; error: TechnicalError; evidence: JsonValue };
 export type RunConcurrency = number;
+export const DEFAULT_RUN_CONCURRENCY: RunConcurrency = 1;
 export function isRunConcurrency(value: unknown): value is RunConcurrency {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 }
@@ -89,7 +101,7 @@ export interface EvaluationRequest {
   modelConcurrency?: RunConcurrency[];
   execution: { concurrency: RunConcurrency; parallelModels?: number; callTimeoutMs: number; failurePolicy?:'skip-observed-timeout-v1'|'output-idle-v1' };
 }
-export interface ExecutionChange {at:string;before:EvaluationRequest['execution'];after:EvaluationRequest['execution'];reason:'output-idle-upgrade-v1'|'run-concurrency-v1'}
+export interface ExecutionChange {at:string;before:EvaluationRequest['execution'];after:EvaluationRequest['execution'];reason:'output-idle-upgrade-v1'|'run-concurrency-v1'|'batch-parallel-models-v1'}
 export interface AttemptObservation {
   attemptId: string; itemId: string; track: Track; phase: 'answer' | 'judge';
   startedAt: string; endedAt: string; firstContentAt?: string;

@@ -7,6 +7,7 @@ import {RUNTIME_PINS} from './pins.ts';
 import {CONTEST_DIAGNOSTIC_SHA256} from './contest-diagnostic-pin.ts';
 import {CONTEST_CACHE_SHA256} from './contest-cache-pin.ts';
 import {ContestFrames} from './contest-frames.ts';
+import {driverEnvironment,driverFailureTail} from './driver-env.ts';
 import {DriverDiagnostics,type ContestDiagnostics} from './contest-diagnostics.ts';
 import type {ContestOutcome,ContestRunner} from './contest-runner.ts';
 const unreaped=new Set<ChildProcess>();
@@ -76,9 +77,9 @@ export function createContestDiagnosticRunner(runtimeRoot:string,driverRoot:stri
       const diagnostic=safety||options.onDiagnostics?new DriverDiagnostics():undefined;
       let diagnosticFailed=false;
       const childStart=performance.now();
-      const result=await new Promise<{code:number|null;stopped?:'cancelled'|'timeout'|'resource'|'assertion'|'frame';spawnFailed:boolean;unreaped?:true}>(done=>{
-        const child=spawn(join(host,'python.exe'),['-I','-B','-X','utf8',join(driver,'execute_contest_wasi.py')],{shell:false,windowsHide:true,cwd:host,env:{},stdio:['pipe','pipe','pipe']});
-        let bytes=0,stopped:'cancelled'|'timeout'|'resource'|'assertion'|'frame'|undefined,spawnFailed=false;
+      const result=await new Promise<{code:number|null;failure?:string;stopped?:'cancelled'|'timeout'|'resource'|'assertion'|'frame';spawnFailed:boolean;unreaped?:true}>(done=>{
+        const child=spawn(join(host,'python.exe'),['-I','-B','-X','utf8',join(driver,'execute_contest_wasi.py')],{shell:false,windowsHide:true,cwd:host,env:driverEnvironment(),stdio:['pipe','pipe','pipe']});
+        let bytes=0,failure='',stopped:'cancelled'|'timeout'|'resource'|'assertion'|'frame'|undefined,spawnFailed=false;
         let grace:ReturnType<typeof setTimeout>|undefined;
         let closed!:()=>void;const closure=new Promise<void>(resolve=>closed=resolve);
         const stop=(why:typeof stopped)=>{
@@ -92,10 +93,11 @@ export function createContestDiagnosticRunner(runtimeRoot:string,driverRoot:stri
         const timer=setTimeout(()=>stop('timeout'),remainingMs);signal.addEventListener('abort',cancel,{once:true});if(signal.aborted)cancel();
         child.stdout.on('data',(chunk:Buffer)=>{if(stopped)return;bytes+=chunk.length;if(bytes>24*1024*1024){stop('resource');return;}try{if(frames.push(chunk.toString('utf8')))stop('assertion');}catch{stop('frame');}});
         child.stderr.on('data',(chunk:Buffer)=>{
+          failure=driverFailureTail(failure+chunk.toString('utf8'));
           if(!diagnostic||diagnosticFailed)return;
           try{diagnostic.push(chunk,Math.round(performance.now()-childStart));}catch{diagnosticFailed=true;}
         });child.stdin.on('error',()=>{});child.on('error',()=>{spawnFailed=true;});
-        child.on('close',code=>{clearTimeout(timer);clearTimeout(grace);unreaped.delete(child);closed();signal.removeEventListener('abort',cancel);done({code,spawnFailed,...(stopped?{stopped}:{})});});
+        child.on('close',code=>{clearTimeout(timer);clearTimeout(grace);unreaped.delete(child);closed();signal.removeEventListener('abort',cancel);done({code,spawnFailed,failure,...(stopped?{stopped}:{})});});
         child.stdin.end(JSON.stringify({runtimeRoot:guest,cacheRoot,inputPath,...limits,wallMs:remainingMs,...(diagnostic?{diagnostics:true}:{})}));
       });
       trace.childMs=Math.round(performance.now()-childStart);
@@ -114,7 +116,7 @@ export function createContestDiagnosticRunner(runtimeRoot:string,driverRoot:stri
       if(safety&&result.stopped==='timeout')return wall('process');
       if(safety&&result.stopped==='resource')return {kind:'environment-error',code:'CONTEST_HOST_OUTPUT_LIMIT',elapsedMs:elapsedMs()};
       if(result.stopped)return {kind:'failed',reason:result.stopped,elapsedMs:elapsedMs()};
-      if(result.code!==0)return {kind:'environment-error',code:'HOST_DRIVER_FAILED',elapsedMs:elapsedMs()};
+      if(result.code!==0)return {kind:'environment-error',code:'HOST_DRIVER_FAILED',...(result.failure?{detail:result.failure}:{}),elapsedMs:elapsedMs()};
       try{
         const verdict=frames.finish();
         if(safety&&verdict.kind==='failed'){

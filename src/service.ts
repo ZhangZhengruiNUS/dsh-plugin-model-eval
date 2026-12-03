@@ -10,7 +10,7 @@ import {createCalibrationExperiment} from './speed/calibration-experiment.ts';
 import {speedClock,type SpeedClock} from './speed/clock.ts';
 import {createLiveEstimator} from './estimation/live.ts';
 import {estimateRoughRemaining} from './estimation/rough-remaining.ts';
-import {JUDGE_ITEM_PENDING,isRunConcurrency} from './contracts.ts';
+import {DEFAULT_RUN_CONCURRENCY,JUDGE_ITEM_PENDING,isRunConcurrency} from './contracts.ts';
 import {previewEstimate,previewInputs,matchingPreviewConfig,runInput,addHistoryPriors} from './estimation/inputs.ts';
 import {estimateBatch} from './estimation/engine.ts';
 import type {EstimateSnapshot,EstimationRunInput,SpeedSession,RunEstimation,TimeAdvisorResult} from './estimation/contracts.ts';
@@ -22,7 +22,7 @@ import {defaultRoot,switchRoot,prepareResources,prepareProtocolResources,type Pr
 import {readRecord,writeRecord} from './history/atomic.ts';import {openHistory,type HistoryStore} from './history/store.ts';import {createCleanup,measureRunUsage} from './history/cleanup.ts';
 import {createQueue,dispatchableRunIds,type BatchView,type EvaluationQueue} from './jobs/queue.ts';import {gradeGeneral} from './evaluation/grade-general.ts';import {createCodeRunner} from './runtime/runner.ts';import {createRuleGrader} from './runtime/rule-grader.ts';import {createWritingGrader,type WritingRubric} from './writing/judge.ts';
 import {validateEnvelope,type Action} from './host/api.ts';import {fingerprintTarget} from './model/identity.ts';
-import {selfcheckEnvironment,selfcheckFailure} from './resources/selfcheck.ts';
+import {selfcheckEnvironment,selfcheckContestDriver,selfcheckFailure} from './resources/selfcheck.ts';
 import {readComparisonMetadata} from './comparison/project.ts';
 import {projectCommonItems} from './comparison/common-items.ts';
 import {projectReferenceCommon} from './comparison/reference-common.ts';
@@ -35,7 +35,7 @@ import type {ProtocolRegistry,ResolvedProtocolSet} from './evaluation/tier-contr
 import {identityHash,protocolKey} from './evaluation/protocol-identity.ts';
 import {createContestDiagnosticRunner} from './runtime/contest-diagnostic-runner.ts';
 import {createContestRunner} from './runtime/contest-runner.ts';
-import {CONTEST_SCORING_LIMITS} from './evaluation/contest-budget.ts';
+import {CONTEST_SCORING_LIMITS} from './evaluation/contest-budget.ts';import {usesContestWallSafety} from './evaluation/five-schema.ts';
 import {createReuseHistory,readUpgradeItems} from './history/reuse.ts';
 import {createEditionReuseHistory} from './history/edition-reuse.ts';
 import {checkUpgrade} from './evaluation/reuse-eligibility.ts';
@@ -45,11 +45,12 @@ import {reuseTargetBinding} from './model/reuse-identity.ts';
 import {createToolDispatcher} from './runtime/tool-dispatcher.ts';import {createToolSessionRunner,type ToolSessionInput} from './host/tool-session.ts';
 import {OUTPUT_IDLE_POLICY} from './jobs/timeout-policy.ts';
 import {restorePreparedEnvironments} from './resources/restore.ts';
-import {hasMixedExecution,executionChangedEstimate} from './jobs/execution-conditions.ts';
+import {hasMixedExecution,executionChangedEstimate,hasBatchParallelChange} from './jobs/execution-conditions.ts';
 import {createOrdinaryTiming} from './estimation/ordinary-timing.ts';
 import {createTimingTraceHistory} from './history/timing-traces.ts';import {timingGroups,timingCleanupIds} from './estimation/timing-groups.ts';
 import {createCodingDiagnostics,type CodingDiagnosticDependencies} from './diagnostics/coding.ts';
 import {generalWritingRef,LEGACY_WRITING_ID} from './evaluation/writing-edition.ts';
+import {maskCredentials} from './host/upstream-error.ts';
 import {readPreviousWritingQuestions} from './resources/legacy-writing-cache.ts';
 const fail=(code:string):never=>{throw Object.assign(new Error(code),{code});};
 const advisorOfferLifetimeMs=120000,advisorReadTimeoutMs=5000;
@@ -74,7 +75,11 @@ export async function createEvaluationService(deps:ServiceDependencies) {
   async function prepareEnvironment(descriptor:ProtocolDescriptor){
     const candidate=deps.prepareEnvironment?await deps.prepareEnvironment(store.root,descriptor):descriptor.general.tier==='legacy'?await prepareResources(store.root,manifest,deps.packageResources):await prepareProtocolResources(store.root,descriptor,join(deps.packageResources,'..'));
     if(candidate.resourceVersion!==descriptor.refs.resourceVersion||candidate.rootPath!==store.root)fail('PREPARED_VERSION_MISMATCH');
-    if(!deps.prepareEnvironment){await selfcheckEnvironment(candidate.resourcesPath);if(descriptor.general.tier!=='legacy'){const result=await createContestRunner(join(candidate.resourcesPath,'runtime')).runContest({id:'tier-environment-selfcheck-v1',cases:[{stdin:'21\n',expected:'42\n'}],limits:CONTEST_SCORING_LIMITS},'print(int(input()) * 2)',new AbortController().signal);if(result.kind!=='passed')selfcheckFailure('contest',result);}}
+    if(!deps.prepareEnvironment){await selfcheckEnvironment(candidate.resourcesPath);if(descriptor.general.tier!=='legacy'){
+      // Wall-safe grading runs the packaged diagnostic driver. A driver that cannot be verified
+      // fails every contest item, so report it here, before any model request is made.
+      if(usesContestWallSafety(descriptor.general.schema))await selfcheckContestDriver(deps.packageResources);
+      const result=await createContestRunner(join(candidate.resourcesPath,'runtime')).runContest({id:'tier-environment-selfcheck-v1',cases:[{stdin:'21\n',expected:'42\n'}],limits:CONTEST_SCORING_LIMITS},'print(int(input()) * 2)',new AbortController().signal);if(result.kind!=='passed')selfcheckFailure('contest',result);}}
     return candidate;
   }
   let mutations:Promise<unknown>=Promise.resolve();const handles=new Map<string,{snapshot:TargetSnapshot;overrides:Record<string,ParamValue>;deployment?:TargetSnapshot['deployment']}>();
@@ -88,6 +93,9 @@ export async function createEvaluationService(deps:ServiceDependencies) {
   let commonRead:{key:string;promise:Promise<unknown>}|undefined;
   let coding:Awaited<ReturnType<typeof createCodingDiagnostics>>,codingLease:ActivityLease|undefined,codingDone=Promise.resolve();
   const safeCode=(error:unknown)=>{const value=(error as {code?:string;message?:string})?.code??(error as Error)?.message;return /^[A-Z][A-Z0-9_]{1,70}$/.test(value??'')?value!:'ENVIRONMENT_NOT_PREPARED';};
+  // Bounded host-side explanation (e.g. the driver's last stderr line) for a preparation failure.
+  const preparationDetail=(error:unknown)=>{const d=(error as {detail?:unknown})?.detail;return typeof d==='string'&&d.trim()?maskCredentials(d.trim().slice(0,240)):undefined;};
+  const preparationCode=(error:unknown)=>{const code=safeCode(error),detail=preparationDetail(error);return detail?code+' '+detail:code;};
   function defaultPreparation() {
     const admitted = registry.list().filter(descriptor => descriptor.allowNewRuns);
     const current = admitted.filter(descriptor => isCurrentGeneralRelease(descriptor.refs));
@@ -102,7 +110,7 @@ export async function createEvaluationService(deps:ServiceDependencies) {
       return candidate;
     } catch (error) {
       environments.delete(key);
-      preparationErrors.set(key, safeCode(error));
+      preparationErrors.set(key, preparationCode(error));
       throw error;
     }
   }
@@ -137,7 +145,7 @@ export async function createEvaluationService(deps:ServiceDependencies) {
     return {check,map:map!,sourceProtocol};
   }
   function usesCustomScheduling(batch:BatchView):boolean{
-    return (batch.execution.parallelModels??1)>1||Object.keys(batch.runConcurrency??{}).length>0;
+    return (batch.execution.parallelModels??1)>1||hasBatchParallelChange(batch)||Object.keys(batch.runConcurrency??{}).length>0;
   }
   async function getInputs(batchId:string,includeDeferred=false){
     const view=queue.snapshot(),batch=view.batches.find(b=>b.batchId===batchId);if(!batch)fail('BATCH_NOT_FOUND');const result:EstimationRunInput[]=[],summaries=await store.listSummaries();
@@ -207,7 +215,7 @@ export async function createEvaluationService(deps:ServiceDependencies) {
       for(const summary of restoredSummaries)if(summary.estimation){if(hasMixedExecution(summary)){live.restoreRun(summary.runId,summary.batchId,executionChangedEstimate(clock.now(),Object.values(summary.tracks).reduce((n,t)=>n+t.required,0),Object.values(summary.tracks).every(t=>t.status==='completed')));continue;}const current=summary.estimation.final??summary.estimation.current,batch=queue.snapshot().batches.find(b=>b.batchId===summary.batchId);const {remainingMs,totalMs,referenceRemainingMs,referenceTotalMs,observedRemainingMs,...base}=current;live.restoreRun(summary.runId,summary.batchId,current.algorithm==='estimate-v3'&&current.state==='completed'?current:batch?.status==='pending'?{...base,state:'pending'}:batch?.status==='completed'?current:{...current,state:'paused'});}
       if(!deps.prepareEnvironment&&(await readdir(join(store.root,'resources'))).length){
         const restore=()=>restorePreparedEnvironments({root:store.root,packageRoot:join(deps.packageResources,'..'),manifest,descriptors:defaultPreparation(),prepare:prepareEnvironment,stopped:()=>disposed,
-          onPrepared(descriptor,candidate){environments.set(refsKey(descriptor.refs),candidate);},onError(descriptor,error){preparationErrors.set(refsKey(descriptor.refs),safeCode(error));}});
+          onPrepared(descriptor,candidate){environments.set(refsKey(descriptor.refs),candidate);},onError(descriptor,error){preparationErrors.set(refsKey(descriptor.refs),preparationCode(error));}});
         if(backgroundEnvironment){
           const lease=activity.claim('prepare','startup-environment-check');preparing=true;
           environmentRecovery=restore().catch(error=>{for(const d of defaultPreparation())preparationErrors.set(refsKey(d.refs),safeCode(error));}).finally(()=>{preparing=false;lease.release();});
@@ -410,18 +418,21 @@ export async function createEvaluationService(deps:ServiceDependencies) {
       }
       case 'protocolCatalog':return protocolCatalog();
       case 'catalog':return deps.adapter.catalog();
-      case 'settings':return {rootPath:store.root,writable:store.writable,prepared:environments.size>0,preparing,bytes:[...new Map([...environments.values()].map(e=>[e.resourcesPath,e])).values()].reduce((n,e)=>n+e.bytes,0),execution:{concurrency:4,callTimeoutMs:300000},rubricId:rubric.id,judgePromptId:rubric.promptId};
+      case 'settings':return {rootPath:store.root,writable:store.writable,prepared:environments.size>0,preparing,bytes:[...new Map([...environments.values()].map(e=>[e.resourcesPath,e])).values()].reduce((n,e)=>n+e.bytes,0),execution:{concurrency:DEFAULT_RUN_CONCURRENCY,callTimeoutMs:300000},rubricId:rubric.id,judgePromptId:rubric.promptId};
       case 'snapshot':{
         const captured=store,epoch=rootEpoch;
         const choice=(await deps.adapter.catalog()).find(x=>x.providerId===payload.providerId&&x.modelId===payload.modelId);if(!choice)return fail('MODEL_NOT_CONFIGURED');
         const overrides=(payload.overrides??{}) as Record<string,ParamValue>;if(!overrides||typeof overrides!=='object'||Array.isArray(overrides))return fail('INVALID_PARAMETER');
         for(const value of Object.values(overrides))if(!value||!['known','unset'].includes(value.state)||value.state==='known'&&value.source!=='override')return fail('INVALID_PARAMETER');
-        const snapshot=structuredClone(await deps.adapter.snapshot(choice,overrides));
+        const configuration=deps.adapter.snapshotWithOptions
+          ? await deps.adapter.snapshotWithOptions(choice,overrides)
+          : {target:await deps.adapter.snapshot(choice,overrides)};
+        const snapshot=structuredClone(configuration.target);
         let deployment:TargetSnapshot['deployment'];
         if(payload.deployment!==undefined){if(typeof payload.deployment!=='string'||payload.deployment.length>100)return fail('INVALID_PARAMETER');if(payload.deployment.trim())snapshot.deployment=deployment={value:payload.deployment.trim(),source:'user'};}
         if(disposed||captured!==store||epoch!==rootEpoch||activity.snapshot()?.kind==='root-change')return fail('COMPARISON_STALE');
         const fingerprint=fingerprintTarget(snapshot),handle=randomUUID();handles.set(handle,{snapshot:structuredClone(snapshot),overrides:structuredClone(overrides),...(deployment?{deployment}:{})});if(handles.size>1000)handles.delete(handles.keys().next().value!);
-        return {handle,target:snapshot,fingerprint};
+        return {handle,target:snapshot,fingerprint,...(configuration.reasoning?{reasoning:configuration.reasoning}:{})};
       }
       case 'prepare':return mutate(async()=>{
         writable();inactive();
@@ -441,7 +452,7 @@ export async function createEvaluationService(deps:ServiceDependencies) {
               if (requested?.generalId !== descriptor.refs.generalId) await registry.resolve(descriptor.refs);
               prepared.set(version, await prepareDescriptor(descriptor, prepared.get(version)));
             } catch (error) {
-              const code = safeCode(error);
+              const code = preparationCode(error);
               environments.delete(refsKey(descriptor.refs));
               preparationErrors.set(refsKey(descriptor.refs), code);
               firstError ??= code;
@@ -514,6 +525,14 @@ export async function createEvaluationService(deps:ServiceDependencies) {
       case 'rejudge':return mutate(async()=>{
         writable();
         await queue.rejudge(String(payload.batchId),String(payload.operationId));
+        return queue.snapshot();
+      });
+      case 'setBatchParallelModels':return mutate(async()=>{
+        writable();
+        const batchId=String(payload.batchId),current=activity.snapshot();
+        if(current&&(current.kind!=='evaluation'||current.state!=='running'||current.id!==batchId))fail('ACTIVITY_BUSY');
+        await queue.setBatchParallelModels(batchId,payload.parallelModels as number);
+        void live?.invalidate(batchId,'scope').catch(()=>{});
         return queue.snapshot();
       });
       case 'setRunConcurrency':return mutate(async()=>{

@@ -29,11 +29,14 @@ const directoryErrors=new Set(['ROOT_INSUFFICIENT_SPACE','ENOSPC','HISTORY_READ_
 export function LocalPreparationNotice({state,retry,settings,disabled}:{state:LocalPreparation;retry():void;settings():void;disabled:boolean}){
   if(state.phase==='pending')return <div className="me-active-banner" role="status"><span className="me-pulse"/>正在准备本地评分资源…</div>;
   const code=state.code??'';
-  const selfcheck=code.match(/^ENVIRONMENT_SELFCHECK_(CODE|RULE|CONTEST)_(.+)$/);
+  // Preparation errors may carry a bounded host-side explanation after the code.
+  const [codeOnly=code,...rest]=code.split(/\s+/),detail=rest.length?rest.join(' ').trim():'';
+  const selfcheck=codeOnly.match(/^ENVIRONMENT_SELFCHECK_(CODE|RULE|CONTEST)_(.+)$/);
   const stage=selfcheck&&{CODE:'代码运行',RULE:'规则评分',CONTEST:'竞赛代码评分'}[selfcheck[1] as 'CODE'|'RULE'|'CONTEST'];
-  const message=stage?`本地${stage}自检${selfcheck?.[2]==='TIMEOUT'?'超时':'未通过'}。请重试准备。`:preparationReasons[code]??state.reason??'本地评分资源尚未准备，请重试。';
+  const message=stage?`本地${stage}自检${selfcheck?.[2]==='TIMEOUT'?'超时':'未通过'}。请重试准备。`:preparationReasons[codeOnly]??state.reason??'本地评分资源尚未准备，请重试。';
   return <div className="me-inline-warning">
     <p role="alert">{message}</p>
+    {detail&&<p className="me-help me-error-text">{detail}</p>}
     <div className="me-actions">
       <Button onClick={retry} disabled={disabled}>重试准备</Button>
       {directoryErrors.has(code)&&<Button kind="text" onClick={settings}>打开设置</Button>}

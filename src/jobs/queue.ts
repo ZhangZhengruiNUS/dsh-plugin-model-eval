@@ -36,7 +36,7 @@ export interface RunControl {
   itemId?: string;
 }
 export interface BatchStartupTiming {receivedAt:string;verificationMs:number;acceptedMs:number;firstDispatchMs?:number}
-export interface BatchView {batchId:string;startup?:BatchStartupTiming;supersedesBatchId?:string;runIds:string[];status:'queued'|'running'|'paused'|'pending'|'completed';createdAt:string;estimate?:EstimateSnapshot;lastError?:TechnicalError;pendingItems?:{runId:string;itemId:string;error:TechnicalError}[];judge?:JudgeSnapshot;execution:EvaluationRequest['execution'];executionChanges?:ExecutionChange[];runControls?:Record<string,RunControl>;activeRunId?:string;settlingRunId?:string;activeRunIds?:string[];settlingRunIds?:string[];runConcurrency?:Record<string,RunConcurrency>;runExecutionChanges?:Record<string,ExecutionChange[]>;etaSamples?:Record<string,number>}
+export interface BatchView {batchId:string;startup?:BatchStartupTiming;supersedesBatchId?:string;runIds:string[];status:'queued'|'running'|'paused'|'pending'|'completed';createdAt:string;estimate?:EstimateSnapshot;lastError?:TechnicalError;pendingItems?:{runId:string;itemId:string;error:TechnicalError}[];judge?:JudgeSnapshot;execution:EvaluationRequest['execution'];executionChanges?:ExecutionChange[];runControls?:Record<string,RunControl>;activeRunId?:string;settlingRunId?:string;activeRunIds?:string[];settlingRunIds?:string[];drainingRunIds?:string[];localRegrading?:true;runConcurrency?:Record<string,RunConcurrency>;runExecutionChanges?:Record<string,ExecutionChange[]>;etaSamples?:Record<string,number>}
 export interface QueueView {activeBatchId?:string;batches:BatchView[];recoveryIssues?:{runId:string;code:string}[]}
 export interface CreatedBatch extends BatchView {runs:RunSummary[];activeBatchId?:string}
 export interface CreateBatchResult extends CreatedBatch {rootId:string;rootEpoch:number}
@@ -54,7 +54,7 @@ export interface GradeServices {
 }
 type LocalRegrade={operationId:string;batchId:string;items:{runId:string;itemId:string;revision:number}[];startedAt:string;finishedAt?:string};
 const isLocalDeadline=(error:TechnicalError)=>error.phase==='grader'&&error.code==='CONTEST_WALL_LIMIT';
-export interface EvaluationQueue {controlRuns(batchId:string,runIds:readonly string[],operation:'hold'|'resume',prepare?: (runIds:readonly string[],admission:ProtocolAdmission)=>Promise<void>,policy?:'output-idle-v1'):Promise<void>;setRunConcurrency(batchId:string,runId:string,concurrency:RunConcurrency):Promise<void>;controlRun(batchId:string,runId:string,operation:RunOperation,startIfIdle:boolean,prepare?: (runIds:readonly string[],admission:ProtocolAdmission)=>Promise<void>,policy?:'output-idle-v1'):Promise<void>;rejudge(batchId:string,operationId:string):Promise<void>;attachImported(batch:BatchView,runId:string,operationId:string):Promise<void>;saveEstimate(batchId:string,estimate:EstimateSnapshot):Promise<void>;enqueue(request:EvaluationRequest,admission?:ProtocolAdmission,startup?:StartupMeasurement):Promise<CreatedBatch>;pause(batchId:string):Promise<void>;resume(batchId:string,judge?:JudgeSnapshot,policy?:'output-idle-v1',admission?:ProtocolAdmission):Promise<void>;snapshot():QueueView;activeWork(batchId:string):ActiveWork|undefined;idle():Promise<void>;dispose():Promise<void>}
+export interface EvaluationQueue {setBatchParallelModels(batchId:string,parallelModels:number):Promise<void>;controlRuns(batchId:string,runIds:readonly string[],operation:'hold'|'resume',prepare?: (runIds:readonly string[],admission:ProtocolAdmission)=>Promise<void>,policy?:'output-idle-v1'):Promise<void>;setRunConcurrency(batchId:string,runId:string,concurrency:RunConcurrency):Promise<void>;controlRun(batchId:string,runId:string,operation:RunOperation,startIfIdle:boolean,prepare?: (runIds:readonly string[],admission:ProtocolAdmission)=>Promise<void>,policy?:'output-idle-v1'):Promise<void>;rejudge(batchId:string,operationId:string):Promise<void>;attachImported(batch:BatchView,runId:string,operationId:string):Promise<void>;saveEstimate(batchId:string,estimate:EstimateSnapshot):Promise<void>;enqueue(request:EvaluationRequest,admission?:ProtocolAdmission,startup?:StartupMeasurement):Promise<CreatedBatch>;pause(batchId:string):Promise<void>;resume(batchId:string,judge?:JudgeSnapshot,policy?:'output-idle-v1',admission?:ProtocolAdmission):Promise<void>;snapshot():QueueView;activeWork(batchId:string):ActiveWork|undefined;idle():Promise<void>;dispose():Promise<void>}
 const preparationErrorCodes=new Set([
   'TARGET_CHANGED','MODEL_NOT_CONFIGURED','UNSUPPORTED_PARAMETER','UNKNOWN_PARAMETER_OVERRIDE','INVALID_PARAMETER',
   'UNSUPPORTED_PROMPT_ROLE','AUTH','AUTHENTICATION_ERROR','AUTHENTICATION_FAILED','INVALID_CONFIG',
@@ -67,7 +67,7 @@ const localErrorCodes=new Set([
   'INVALID_EXECUTION_ORDER','EXECUTION_JOURNAL_INVALID','PROTOCOL_CHANGED','PROTOCOL_DEFINITION_CHANGED',
   'PROTOCOL_ITEMS_CHANGED','PROTOCOL_UNAVAILABLE','LOCAL_REGRADE_INPUT_CHANGED','JUDGE_PROTOCOL_CHANGED',
 ]);
-const failure=(code:string,phase:TechnicalError['phase']='storage',retryable=false):TechnicalError=>({code,phase,retryable,message:phase==='storage'?'本地记录无法完成保存，已停止派发。':'本轮评测需要处理后继续。'});
+const failure=(code:string,phase:TechnicalError['phase']='storage',retryable=false):TechnicalError=>({code,phase,retryable,message:code==='TARGET_CHANGED'?'模型配置不一致，未发出请求。':phase==='storage'?'本地记录无法完成保存，已停止派发。':'本轮评测需要处理后继续。'});
 const fail=(code:string):never=>{throw Object.assign(new Error(code),{code});};
 export interface RunSettlement {runId:string;batchId:string;memberRunIds:string[];reason:'drained'|'paused'|'technical-error';pendingItems:NonNullable<BatchView['pendingItems']>}
 export interface QueueTimingObserver {onTimingStart?:(runId:string,sampleId:string)=>Promise<void>;onTimingSample?:(runId:string,sample:PerformanceSample)=>Promise<void>;onTimingRunEnd?:(runId:string)=>Promise<void>;onTimingRunSettled?:(context:RunSettlement)=>Promise<void>}
@@ -87,10 +87,15 @@ function createWakeup() {
 function executionForRun(batch:BatchView,runId:string):EvaluationRequest['execution'] {
   return {...batch.execution,concurrency:batch.runConcurrency?.[runId]??batch.execution.concurrency};
 }
+function withParallelModels(execution:EvaluationRequest['execution'],limit:number):EvaluationRequest['execution']{
+  const {parallelModels:_,...base}=execution;
+  return limit===1?base:{...base,parallelModels:limit};
+}
 export function createQueue(store:HistoryStore,adapter:HostAdapter,registry:ProtocolRegistry,graders:GradeServices,options:QueueTimingObserver&{sampleMultiConfigEta?:boolean;clock?:RetryClock;prepareRegrade?:(protocol:ResolvedProtocolSet)=>Promise<void>;onChange?:(runId:string)=>void;calibration?:{signal:AbortSignal;reserve:()=>boolean;canDispatch?:()=>boolean;recordUsage:(usage:GeneratedAnswer['observations']['usage'])=>void}}={}):EvaluationQueue {
   const batches=new Map<string,BatchView>(),recoveryIssues:NonNullable<QueueView['recoveryIssues']>=[];let active:string|undefined,controller:AbortController|undefined,running:Promise<void>=Promise.resolve(),disposed=false,admitting=false,gradingTail:Promise<unknown>=Promise.resolve();
   const currentRuns=new Map<string,{controller:AbortController;wakeup:Wakeup;done:Promise<void>}>();
   const dispatchWakeup=createWakeup();
+  const draining=new Set<string>(),yieldedRuns=new Set<string>();
   let dispatched=new Set<string>();
   const deferredThisExecution=new Map<string,Set<string>>();
   let dispatchClosed=false;
@@ -220,11 +225,13 @@ export function createQueue(store:HistoryStore,adapter:HostAdapter,registry:Prot
       const changes=executionJournal(batch,id,initial),saved=summary.executionChanges??[];
       let previous=initial;
       for(const change of changes){
+        const limit=change.after.parallelModels??1;
         const expected=change.reason==='output-idle-upgrade-v1'
           ? {...previous,failurePolicy:'output-idle-v1'}
           : change.reason==='run-concurrency-v1'&&isRunConcurrency(change.after.concurrency)
             ? {...previous,concurrency:change.after.concurrency}
-            : undefined;
+            : change.reason==='batch-parallel-models-v1'&&isRunConcurrency(limit)&&limit<=batch.runIds.length
+              ? withParallelModels(previous,limit) : undefined;
         if(!expected||!Number.isFinite(Date.parse(change.at))||identityHash(change.before)!==identityHash(previous)||
           identityHash(change.after)!==identityHash(expected))fail('EXECUTION_JOURNAL_INVALID');
         previous=change.after;
@@ -439,7 +446,7 @@ export function createQueue(store:HistoryStore,adapter:HostAdapter,registry:Prot
     await processItem(runId,q,batch,signal,protocol,undefined,false,q.track==='writing');
     if(signal.aborted||batch.lastError)return;
     const saved=await store.getItem(runId,q.id);
-    if(signal.aborted)return;
+    if(signal.aborted||!batch.etaSamples)return;
     if(saved?.answer?.complete&&(q.track==='writing'||saved.grade?.kind==='scored')){
       const observed=saved.answer.observations;
       const ms=saved.toolObservation?.durationMs??observed.timing?.totalMs??
@@ -465,16 +472,19 @@ export function createQueue(store:HistoryStore,adapter:HostAdapter,registry:Prot
     }
     return hasWork;
   }
-  function upgradeExecution(batch:BatchView,policy?:'output-idle-v1'):void {
-    if(!policy||batch.execution.failurePolicy===policy)return;
-    const before=structuredClone(batch.execution);
-    batch.execution={...before,failurePolicy:policy};
-    const change={at:new Date().toISOString(),before,after:structuredClone(batch.execution),reason:'output-idle-upgrade-v1' as const};
+  function changeBatchExecution(batch:BatchView,after:BatchView['execution'],reason:ExecutionChange['reason']):void {
+    const before=batch.execution;
+    batch.execution=after;
+    const change={at:new Date().toISOString(),before,after,reason};
     (batch.executionChanges??=[]).push(change);
     for(const [id,changes] of Object.entries(batch.runExecutionChanges??{})){
       const concurrency=executionForRun(batch,id).concurrency;
       changes.push({...change,before:{...before,concurrency},after:{...change.after,concurrency}});
     }
+  }
+  function upgradeExecution(batch:BatchView,policy?:'output-idle-v1'):void {
+    if(policy&&batch.execution.failurePolicy!==policy)
+      changeBatchExecution(batch,{...batch.execution,failurePolicy:policy},'output-idle-upgrade-v1');
   }
   async function settledBatchStatus(batch:BatchView,paused:boolean):Promise<BatchView['status']> {
     for(const id of batch.runIds){
@@ -489,27 +499,29 @@ export function createQueue(store:HistoryStore,adapter:HostAdapter,registry:Prot
     return 'completed';
   }
   async function executeRun(batch:BatchView,runId:string,signal:AbortSignal,wakeup:Wakeup,sampling:boolean,
-    local:LocalRegrade|undefined,admission:ProtocolAdmission,previouslyDeferred:ReadonlySet<string>):Promise<void>{
+    local:LocalRegrade|undefined,admission:ProtocolAdmission,previouslyDeferred:ReadonlySet<string>):Promise<boolean|void>{
     const {summary,manifest}=await store.getRun(runId);
     if(signal.aborted||batch.runControls?.[runId])return;
-    if(completed(summary)){if(sampling)batch.etaSamples![runId]??=0;return;}
+    if(completed(summary)){if(sampling&&batch.etaSamples)batch.etaSamples[runId]??=0;return;}
     if(!summary.resumeAllowed||summary.details!=='available')fail('RUN_CANNOT_RESUME');
     const protocol=await resolvedRun(manifest,summary,undefined,!!local,admission);
     if(signal.aborted||batch.runControls?.[runId])return;
-    if(!local)resetPending(batch,runId);
+    if(!local&&!yieldedRuns.delete(runId))resetPending(batch,runId);
     const selected=local?.items.filter(x=>x.runId===runId);
     const byId=new Map(protocol.items.map(q=>[q.id,q]));
     const dispatch=manifest.executionOrder?.itemIds.filter(id=>!selected||selected.some(entry=>entry.itemId===id))
       .map(id=>byId.get(id)??fail('PROTOCOL_ITEMS_CHANGED'))??protocol.items;
     await trackState(runId,'running',true);
-    let runThrew=false;
+    let runThrew=false,yielded=false;
     try {
       if(sampling){
+        if(!batch.etaSamples||draining.has(runId))return yielded=true;
         const required=new Set(manifest.requiredItems.map(item=>item.id));
         const first=dispatch.find(question=>question.track==='general'&&required.has(question.id))??
           dispatch.find(question=>required.has(question.id));
         if(!first)fail('PROTOCOL_ITEMS_CHANGED');
         await sampleQuestion(runId,first!,batch,signal,protocol);
+        if(!batch.etaSamples&&!signal.aborted)return yielded=true;
         return;
       }
       for(const track of ['general','writing'] as const){
@@ -526,10 +538,11 @@ export function createQueue(store:HistoryStore,adapter:HostAdapter,registry:Prot
         let workerError:unknown;
         let rejected=false;
         while(index<questions.length||inFlight.size){
-          while(!signal.aborted&&index<questions.length){
+          while(!signal.aborted&&!draining.has(runId)&&index<questions.length){
             const execution=executionForRun(batch,runId);
             if(inFlight.size>=execution.concurrency)break;
             const question=questions[index++]!;
+            if(!local&&deferredThisExecution.get(runId)?.has(question.id))continue;
             const work=processItem(runId,question,batch,signal,protocol,selected?.find(entry=>entry.itemId===question.id),
               previouslyDeferred.has(JSON.stringify([runId,question.id])),false,execution)
               .catch(error=>{workerError=error;rejected=true;rememberFailure(batch,error);controller?.abort();})
@@ -540,12 +553,13 @@ export function createQueue(store:HistoryStore,adapter:HostAdapter,registry:Prot
           await wakeup.wait();
         }
         if(rejected)throw workerError;
+        if(!signal.aborted&&index<questions.length&&draining.has(runId))return yielded=true;
       }
     }catch(error){runThrew=true;throw error;}
     finally{
       const pendingItems=batch.pendingItems?.filter(item=>item.runId===runId)??[];
       const control=batch.runControls?.[runId];
-      const reason:RunSettlement['reason']=runThrew||batch.lastError||control?.error?'technical-error':signal.aborted?'paused':'drained';
+      const reason:RunSettlement['reason']=runThrew||batch.lastError||control?.error?'technical-error':signal.aborted||yielded?'paused':'drained';
       await trackState(runId,reason==='technical-error'||pendingItems.length?'pending':'paused',false,true);
       await refresh(runId);
       if(batch.runControls?.[runId]?.state==='held'&&completed((await store.getRun(runId)).summary))
@@ -565,10 +579,10 @@ export function createQueue(store:HistoryStore,adapter:HostAdapter,registry:Prot
     if(options.calibration?.signal.aborted)budgetAbort();
     try {
       await persist(batch);
-      const limit=local||options.calibration?1:batch.execution.parallelModels??1;
       while(true){
         await store.exclusive(async()=>{});
         if(!batchSignal.aborted){
+          const limit=local||options.calibration?1:batch.execution.parallelModels??1;
           const runnable=dispatchableRunIds(batch);
           while(currentRuns.size<limit){
             const sampleRunId=!local&&batch.etaSamples?runnable.find(id=>batch.etaSamples![id]===undefined):undefined;
@@ -580,8 +594,13 @@ export function createQueue(store:HistoryStore,adapter:HostAdapter,registry:Prot
             // Queued local graders each listen until their turn or cancellation.
             setMaxListeners(0,signal);
             const done=executeRun(batch,runId,signal,wakeup,!!sampleRunId,local,admission,previouslyDeferred)
+              .then(yielded=>{
+                if(yielded&&!signal.aborted&&!batch.runControls?.[runId]){
+                  yieldedRuns.add(runId);dispatched.delete(runId);
+                }
+              })
               .catch(error=>{rememberFailure(batch,error);controller?.abort();})
-              .finally(()=>{currentRuns.delete(runId);dispatchWakeup.notify();});
+              .finally(()=>{draining.delete(runId);currentRuns.delete(runId);dispatchWakeup.notify();});
             currentRuns.set(runId,{controller:runController,wakeup,done});
           }
         }
@@ -611,6 +630,8 @@ export function createQueue(store:HistoryStore,adapter:HostAdapter,registry:Prot
     if(active)fail('QUEUE_BUSY');
     active=batch.batchId;
     dispatched=new Set();
+    draining.clear();
+    yieldedRuns.clear();
     deferredThisExecution.clear();
     dispatchClosed=false;
     localRegrading=!!local;
@@ -647,10 +668,49 @@ export function createQueue(store:HistoryStore,adapter:HostAdapter,registry:Prot
         const settling=ids.filter(id=>current.runControls?.[id]||controller?.signal.aborted);
         if(ids.length){current.activeRunIds=ids;current.activeRunId=ids[0]!;}
         if(settling.length){current.settlingRunIds=settling;current.settlingRunId=settling[0]!;}
+        if(draining.size)current.drainingRunIds=ids.filter(id=>draining.has(id));
+        if(localRegrading)current.localRegrading=true;
       }
       return {batches:batchViews,recoveryIssues:structuredClone(recoveryIssues),...(active?{activeBatchId:active}:{})};
     },
     async idle(){await ready;await admissionDone;await running;},
+    async setBatchParallelModels(id,parallelModels){
+      await ready;
+      if(disposed)fail('QUEUE_DISPOSED');
+      if(!store.writable)fail('HISTORY_READ_ONLY');
+      const batch=batches.get(id);
+      if(!batch)return fail('BATCH_NOT_FOUND');
+      if(!isRunConcurrency(parallelModels)||parallelModels>batch.runIds.length)fail('INVALID_EXECUTION');
+      await store.exclusive(async tx=>{
+        if(admitting||active&&(active!==id||dispatchClosed||localRegrading||options.calibration||controller?.signal.aborted))fail('QUEUE_BUSY');
+        if(batch.status==='completed')fail('RUN_CONTROL_STALE');
+        if((batch.execution.parallelModels??1)===parallelModels)return;
+        const next=structuredClone(batch);
+        changeBatchExecution(next,withParallelModels(next.execution,parallelModels),'batch-parallel-models-v1');
+        delete next.estimate;
+        delete next.etaSamples;
+        try{
+          await writeRecord(join(tx.maintenanceDirectory,'batch-'+id+'.json'),next);
+          batch.execution=next.execution;
+          batch.executionChanges=next.executionChanges!;
+          if(next.runExecutionChanges)batch.runExecutionChanges=next.runExecutionChanges;
+          delete batch.estimate;
+          delete batch.etaSamples;
+          if(active===id){
+            // Keep the earliest active slots. Excess workers finish the questions they own
+            // before releasing their slots; they are not manually paused or aborted.
+            draining.clear();
+            const ids=[...currentRuns].filter(([runId,run])=>!batch.runControls?.[runId]&&!run.controller.signal.aborted).map(([runId])=>runId);
+            for(const runId of ids.slice(parallelModels))draining.add(runId);
+          }
+          await reconcileExecution(batch,tx);
+          if(active===id){for(const run of currentRuns.values())run.wakeup.notify();dispatchWakeup.notify();}
+        }catch(error){
+          if(active===id){rememberFailure(batch,error);controller?.abort();}
+          throw error;
+        }
+      });
+    },
     async setRunConcurrency(id,runId,concurrency){
       await ready;
       if(disposed)fail('QUEUE_DISPOSED');

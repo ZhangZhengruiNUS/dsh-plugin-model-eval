@@ -2,17 +2,17 @@ import {randomUUID} from 'node:crypto';
 import type {HostToolAdapter,ToolCall,ToolBlock,ToolTurnInput,TechnicalError,AttemptObservation} from '../contracts.ts';
 import type {DshCallConfig,DshGenerateOptions,DshChunk} from './adapter.ts';
 import {chunkHasModelOutput,chunkHasText,knownStreamFinishReason} from './stream-output.ts';
-type Prepared={config:DshCallConfig;stream(options:DshGenerateOptions):AsyncIterable<DshChunk>;unchanged():boolean};
+type Prepared={config:DshCallConfig;stream(options:DshGenerateOptions):AsyncIterable<DshChunk>};
 /** Stream data is assembled as data only. No tool action is dispatched here. */
 export function nativeToolTurn(prepare:(input:ToolTurnInput)=>Promise<Prepared>,failure:(error:unknown,sawOutput:boolean)=>TechnicalError):HostToolAdapter['generateTurn'] {
  return async input=>{
   const started=performance.now(),observation:AttemptObservation={...(input.context??{attemptId:randomUUID(),itemId:'tool-session',track:'general',phase:'answer'}),startedAt:new Date().toISOString(),endedAt:'',usage:{available:false}};
   const timing:NonNullable<AttemptObservation['timing']>={prepareMs:0,streamMs:0,totalMs:0,sawReasoning:false,outputTokenScope:'unknown'};observation.timing=timing;
-  let error:TechnicalError|undefined,finish:'stop'|'tool-calls'|'max-tokens'|undefined,invalid:string|undefined,streamStart=started,unchanged:(()=>boolean)|undefined;
+  let error:TechnicalError|undefined,finish:'stop'|'tool-calls'|'max-tokens'|undefined,invalid:string|undefined,streamStart=started;
   let sawOutput=false;
   const calls=new Map<number,ToolCall>(),texts=new Map<number,string>();
   try{
-   const prepared=await prepare(input);unchanged=prepared.unchanged;streamStart=performance.now();timing.prepareMs=streamStart-started;
+   const prepared=await prepare(input);streamStart=performance.now();timing.prepareMs=streamStart-started;
    observation.textReceived=false;
    for await(const chunk of prepared.stream({...prepared.config,messages:structuredClone(input.messages) as DshGenerateOptions['messages'],tools:structuredClone(input.tools),signal:input.signal,purpose:'model-evaluation-tools'})){
     sawOutput||=chunkHasModelOutput(chunk);
@@ -45,7 +45,6 @@ export function nativeToolTurn(prepare:(input:ToolTurnInput)=>Promise<Prepared>,
   if(completeCalls.some(c=>!c.callId||!c.name)||new Set(completeCalls.map(c=>c.callId)).size!==completeCalls.length||finish==='tool-calls'&&!completeCalls.length||finish==='stop'&&completeCalls.length)invalid??='INVALID_TOOL_CALL_STREAM';
   const upstream=error?.upstream;
   if(input.signal.aborted)error={code:'ABORTED',phase:'answer',retryable:false,message:'本轮已暂停。'};
-  else if(unchanged&&!unchanged())error={code:'TARGET_CHANGED',phase:'config',retryable:false,message:'模型配置已变化，请创建新运行。'};
   else if(invalid&&error?.upstreamCause!=='transport')error={code:invalid,phase:'answer',retryable:true,message:'工具调用流不完整，未执行动作。'};
   if(error)return {kind:'technical-missing',error:upstream?{...error,upstream}:error,observation};
   const blocks:ToolBlock[]=[...texts.entries()].sort(([a],[b])=>a-b).map(([,text])=>({type:'text',text}));

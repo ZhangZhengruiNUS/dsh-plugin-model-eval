@@ -1,0 +1,8 @@
+{
+  "packageName": "dsh-model-coordinates",
+  "apiPrefix": "/api/dsh-model-coordinates/v1/",
+  "dataDirectory": ".dsh-model-coordinates",
+  "dataOwner": "dsh-model-coordinates",
+  "preferencePrefix": "dsh-model-coordinates",
+  "enginesDsh": "0.2.2-rc.1 || >=0.2.2-rc.3 <0.2.3-0"
+}

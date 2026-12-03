@@ -53,22 +53,83 @@ test('configured defaults and independent overrides are sent once without writin
   await adapter.generateOnce({target:changed,messages:[{role:'user',content:'question'}],signal:controller.signal,context});
   assert.equal(f.calls.length,2);assert.equal(f.prepared(),4);
 });
+test('picker options come from the bound model without changing the evaluation target',async()=>{
+  const f=fixture([]),llm=f.ctx.llm,advertised={efforts:[{id:'quick',name:'Quick',description:'Not sent to the picker'},{id:'custom-depth',name:'Deep'}],defaultEffort:'quick'};
+  llm.listModels=async()=>[{id:'model-1',name:'Model'},{id:'plain',name:'Plain'}];
+  let prepared=0;
+  llm.prepareCall=async({provider,model,...proposed},_signal,configure)=>{
+    prepared++;
+    const reasoning=model==='model-1'?advertised:undefined;
+    const controls=configure?.(proposed,reasoning?{reasoning}:{})??proposed;
+    const effective=controls.reasoningEffort??reasoning?.defaultEffort;
+    if(effective!==undefined&&!reasoning?.efforts.some(e=>e.id===effective))throw Object.assign(new Error('invalid effort'),{code:'UNSUPPORTED_REASONING_EFFORT'});
+    return {config:{provider,model,...controls,...(effective===undefined?{}:{reasoningEffort:effective})},stream(){assert.fail('No stream during configuration');}};
+  };
+  const adapter=createHostAdapter(f.ctx),[model,plain]=await adapter.catalog();
+  const defaults=await adapter.snapshotWithOptions!(model!,{});
+  assert.equal(prepared,1);
+  assert.deepEqual(defaults.reasoning,{efforts:[{id:'quick',name:'Quick'},{id:'custom-depth',name:'Deep'}],defaultEffort:'quick'});
+  assert.deepEqual(defaults.target,await adapter.snapshot(model!,{}));
+  const overridden=await adapter.snapshotWithOptions!(model!,{reasoningEffort:{state:'known',value:'custom-depth',source:'override'}});
+  assert.deepEqual(overridden.target.controls.reasoningEffort,{state:'known',value:'custom-depth',source:'override'});
+  assert.deepEqual(overridden.reasoning,defaults.reasoning);
+  const noEfforts=await adapter.snapshotWithOptions!(plain!,{});
+  assert.equal(noEfforts.reasoning,undefined);
+  assert.deepEqual(noEfforts.target.controls.reasoningEffort,{state:'unset'});
+  await assert.rejects(adapter.snapshotWithOptions!(model!,{reasoningEffort:{state:'known',value:'high',source:'override'}}),{code:'UNSUPPORTED_REASONING_EFFORT'});
+});
+
 test('route changes stop old targets before dispatch, missing finishes stay incomplete', async () => {
   const f=fixture([{type:'text-delta',index:0,text:'partial'}]),adapter=createHostAdapter(f.ctx);
   const target=await adapter.snapshot((await adapter.catalog())[0]!,{});
   const partial=await adapter.generateOnce({target,messages:[{role:'user',content:'q'}],signal:new AbortController().signal,context});
   assert.equal(partial.complete,false);assert.equal(partial.error?.code,'INCOMPLETE_STREAM');
   f.changeEndpoint();
-  await assert.rejects(adapter.generateOnce({target,messages:[{role:'user',content:'q'}],signal:new AbortController().signal,context}),/TARGET_CHANGED/);
+  await assert.rejects(adapter.generateOnce({target,messages:[{role:'user',content:'q'}],signal:new AbortController().signal,context}),{code:'TARGET_CHANGED',message:/服务地址/});
+  const tool=await adapter.generateTurn!({target,messages:[],tools:[],signal:new AbortController().signal});
+  assert.equal(tool.kind,'technical-missing');
+  assert.equal(tool.error.code,'TARGET_CHANGED');
+  assert.match(tool.error.upstream?.detail??'',/服务地址/);
   assert.equal(f.calls.length,1);
 });
-test('length limits are complete answers while transport failures redact messages', async () => {
+test('an unverified endpoint cannot reuse a saved target after host settings change',async()=>{
+  const f=fixture([{type:'text-delta',index:0,text:'answer'},{type:'finish',reason:{kind:'stop'}}]);
+  let onChange=()=>{};
+  f.ctx.settings.describe=()=>[{ns:'route.settings',revision:0,value:{}}];
+  f.ctx.llm.listConfigurableProviders=()=>[{provider:'provider-1',settingsNs:'route.settings',settingsPath:[],baseURLEnv:['TEST_BASE_URL']}];
+  f.ctx.effect=install=>install();f.ctx.subscribeChanges=callback=>{onChange=callback;return ()=>{};};
+  const adapter=createHostAdapter(f.ctx),saved=await adapter.snapshot((await adapter.catalog())[0]!,{});
+  const signal=new AbortController().signal,input={target:saved,messages:[{role:'user' as const,content:'q'}],context,signal};
+  assert.deepEqual(saved.routeTarget,{state:'unknown'});
+  assert.equal((await adapter.generateOnce(input)).complete,true);
+  onChange();
+  await assert.rejects(adapter.generateOnce(input),{code:'TARGET_CHANGED'});
+  const tool=await adapter.generateTurn!({target:saved,messages:[],tools:[],signal});
+  assert.equal(tool.kind==='technical-missing'&&tool.error.code,'TARGET_CHANGED');
+  await assert.rejects(createHostAdapter(f.ctx).generateOnce(input),{code:'TARGET_CHANGED'});
+  assert.equal(f.calls.length,1);
+});
+
+test('a settings event during a pinned stream preserves the actual transport error',async()=>{
+  let notify=()=>{};
+  const f=fixture(()=>{notify();return [{type:'finish',reason:{kind:'error',failure:{code:'TRANSPORT',message:'Connection error.'}}}];});
+  f.ctx.effect=install=>install();f.ctx.subscribeChanges=callback=>{notify=callback;return ()=>{};};
+  const adapter=createHostAdapter(f.ctx),target=await adapter.snapshot((await adapter.catalog())[0]!,{}),signal=new AbortController().signal;
+  const result=await adapter.generateOnce({target,messages:[],signal,context});
+  const tool=await adapter.generateTurn!({target,messages:[],tools:[],signal});
+  assert.equal(tool.kind,'technical-missing');
+  for(const error of [result.error,tool.error]){
+    assert.equal(error?.upstreamCause,'transport');
+    assert.equal(error?.upstream?.detail,'Connection error.');
+  }
+});
+test('length limits are complete answers while transport failures retain messages', async () => {
   for (const [reason,complete,truncated] of [[{kind:'max-tokens'},true,true],[{kind:'error',failure:{code:'NETWORK_ERROR',message:'private-example'}},false,false]] as const) {
     const f=fixture([{type:'text-delta',index:0,text:'x'},{type:'finish',reason}]),adapter=createHostAdapter(f.ctx);
     const target=await adapter.snapshot((await adapter.catalog())[0]!,{});
     const result=await adapter.generateOnce({target,messages:[{role:'user',content:'q'}],signal:new AbortController().signal,context});
     assert.equal(result.complete,complete);assert.equal(result.truncated,truncated);
-    assert.ok(!JSON.stringify(result).includes('private-example'));assert.equal(f.calls.length,1);
+    if(!complete)assert.equal(result.error?.upstream?.detail,'private-example');assert.equal(f.calls.length,1);
   }
 });
 test('unsupported route parameters are explicit configuration failures without retry',async()=>{
@@ -77,7 +138,7 @@ test('unsupported route parameters are explicit configuration failures without r
   const result=await adapter.generateOnce({target,messages:[{role:'user',content:'q'}],signal:new AbortController().signal,context});
   assert.equal(result.error?.code,'UNSUPPORTED_OPTION');assert.equal(result.error?.phase,'config');
   assert.equal(result.error?.retryable,false);assert.equal(f.calls.length,1);
-  assert.ok(!JSON.stringify(result).includes('raw-private'));
+  assert.equal(result.error?.upstream?.detail,'raw-private-provider-detail');
 });
 
 test('host canonical context-window failures stay actionable in normal and tool calls without changing parameters',async()=>{
@@ -85,7 +146,7 @@ test('host canonical context-window failures stay actionable in normal and tool 
  const normal=await adapter.generateOnce({target,messages:[{role:'user',content:'q'}],context,signal:new AbortController().signal}),tool=await adapter.generateTurn!({target,messages:[],tools:[],signal:new AbortController().signal});
  assert.equal(normal.complete,false);assert.equal(tool.kind,'technical-missing');
  for(const error of [normal.error,tool.kind==='technical-missing'?tool.error:undefined]){
-  assert.equal(error?.code,'CONTEXT_WINDOW_EXCEEDED');assert.equal(error?.phase,'config');assert.equal(error?.retryable,false);assert.match(error!.message,/上下文/);assert(!JSON.stringify(error).includes('raw-private'));
+  assert.equal(error?.code,'CONTEXT_WINDOW_EXCEEDED');assert.equal(error?.phase,'config');assert.equal(error?.retryable,false);assert.match(error!.message,/上下文/);assert.equal(error?.upstream?.detail,'raw-private-context-details');
  }
  assert.equal(f.calls.length,2);assert(f.calls.every(call=>call.maxTokens===2048&&call.reasoningEffort==='medium'));
 });
@@ -107,8 +168,8 @@ test('diagnostics survive the DSH finish envelope for answer, judge and native t
   for(const error of [normal.error,judge.error,tool.kind==='technical-missing'?tool.error:undefined]){
     assert.equal(error?.code,'UPSTREAM_ERROR');assert.equal(error?.status,undefined);assert.equal(error?.retryable,false);
     assert.deepEqual(error?.upstream,{codes:['SERVER','BadGateway'],httpStatus:502,statusFromMessage:true,requestId:'req_fixture_example_123',
-      detail:'Bad gateway',detailFiltered:true});
-    assert.doesNotMatch(JSON.stringify(error),/Cookie|fixture-secret/);
+      detail:'Bad gateway. Cookie: [已隐藏]',detailFiltered:true});
+    assert.doesNotMatch(JSON.stringify(error),/fixture-secret/);
   }
   assert.equal(judge.error?.phase,'judge');
 });
@@ -137,7 +198,7 @@ test('records stream termination and visible output evidence without changing fa
   assert.equal(observed.observations.streamFinishReason,'max-tokens');
   assert.equal(observed.truncated,true);
 
-  const malformed=fixture([{type:'finish',reason:{kind:'fixture-secret',failure:{code:'PI_AI_ERROR',message:'fixture-secret'}}}]);
+  const malformed=fixture([{type:'finish',reason:{kind:'fixture-secret',failure:{code:'PI_AI_ERROR',message:'Bearer fixture-secret'}}}]);
   const m=createHostAdapter(malformed.ctx),mt=await m.snapshot((await m.catalog())[0]!,{});
   const unknown=await m.generateOnce({target:mt,messages:[],context,signal});
   assert.equal(unknown.observations.streamFinishReason,undefined);
@@ -174,7 +235,7 @@ test('multi-turn tool retries report each upstream failure before holding the sc
   ]);
   assert.equal(errors[2]?.upstream?.requestId,'req_fixture_tool_retry_3');
   assert.equal(errors[2]?.upstream?.httpStatus,502);
-  assert.doesNotMatch(JSON.stringify(errors),/Bearer|fixture-secret/);
+  assert.doesNotMatch(JSON.stringify(errors),/fixture-secret/);
 });
 
 test('confirmed overload diagnostics are retryable while explicit statuses and config errors take precedence',async()=>{
